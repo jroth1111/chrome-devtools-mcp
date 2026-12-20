@@ -21,6 +21,19 @@ const pack = await SiteSnapshotter.run({ mode: "intel", download: false })
 await SiteSnapshotter.exportChunks(pack)
 ```
 
+`watch()` must run before the scenario so route changes, clicks, forms,
+input/change, modal events, storage changes, and DOM mutation bursts are
+recorded. Modes: `quick` (fast scan), `deep` (active network hooks + more
+DOM/CSS detail), `session` (scenario recording), `intel` (deepest; intelligence
+modules, endpoints, schemas, scenario graph, state map, evidence). `download:
+false` returns the pack for programmatic export; `SiteSnapshotter.export()` is
+the interactive download path, `exportChunks(pack)` downloads files
+sequentially with a delay, and `exportZip(pack)` is the fallback when the
+browser blocks many downloads. `SiteSnapshotter.report()` and `inspect(...)`
+print fields (`intelligence`, `endpoints`, `scenario`, `schemas`, `module_graph`,
+`state_map`, `tech_tree`, `evidence`, `confidence`, etc.); `stop()` ends
+recording.
+
 For a scripted run, evaluate `injector.js` and the same calls via Playwright;
 save the returned chunks. The capture is ~30 JSON files (`page.json`, `dom.json`,
 `forms.json`, `css.json`, `jsenv.json`, `storage.json`, `network.json`,
@@ -30,6 +43,21 @@ save the returned chunks. The capture is ~30 JSON files (`page.json`, `dom.json`
 `scenario.json`, `source_maps.json`, `intelligence.json`, `analysis.json`,
 `endpoints.json`, `state_map.json`, `tech_tree.json`, `evidence.json`,
 `confidence.json`, `_pack_meta.json`).
+
+For multi-page sites, `SiteCrawlerSnapshotter` is a Playwright session
+orchestrator: persistent Chromium profile, injects `SiteSnapshotter`, survives
+redirects, walks discovered internal URLs, writes one final session capture.
+
+```sh
+cd SiteCrawlerSnapshotter
+npm install
+npx playwright install chromium
+node src/index.js --url https://example.com --auth none --max-pages 30
+```
+
+`--auth` supports `none|manual|auto|profile`. URL discovery covers DOM, routes,
+network, forms, manifests, sitemap, cache, service worker, JS, and IndexedDB
+hints.
 
 ## Reconstruct
 
@@ -75,3 +103,11 @@ booking/payment rows. Follow with chrome-devtools-mcp for exact bodies.
 - No agent skill/subagent; docs are reference material.
 - Only bookings and payments overview were captured; no payout-history page.
 - The 30-file pack is large; archive only what you need.
+- Best set to feed `SiteReconstructor`: `intelligence.json`, `endpoints.json`,
+  `schemas.json`, `scenario.json`, `module_graph.json`, `state_map.json`,
+  `tech_tree.json`, `evidence.json`, `confidence.json` plus the base
+  `page.json`/`dom.json`/`forms.json`/`routes.json`/`network.json`/
+  `entities.json`.
+- Upstream docs are vendored in `../upstream/browser-re-toolkit/`
+  (`snapshotter-quick-start.md`, `snapshotter-usage.md`,
+  `snapshotter-workflows.md`, `reconstructor-quick-start.md`).

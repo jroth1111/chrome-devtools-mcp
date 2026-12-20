@@ -14,6 +14,14 @@ backend when response bodies are requested.
    including `chrome_navigate`, `chrome_get_web_content`, `chrome_javascript`,
    and `chrome_network_capture`.
 
+**Docs vs live schema:** the upstream `TOOLS.md` documents separate
+`chrome_network_capture_start`/`chrome_network_capture_stop` (webRequest API,
+no bodies) and `chrome_network_debugger_start`/`chrome_network_debugger_stop`
+(Debugger API, with bodies). The live 1.0.0 schema dogfooded here exposes one
+unified `chrome_network_capture` tool with `action: "start" | "stop"` and
+`needResponseBody`. Trust the live tool schema; use `chrome_network_request`
+for a custom HTTP request.
+
 ## Capture with response bodies
 
 ```json
@@ -68,3 +76,11 @@ essentially the page load + GraphQL responses + deliberate wait.
   extension tools; budget time for native-host debugging.
 - **Redaction:** `responseBody` is raw; strip session tokens/cookies before
   sharing.
+- **Tool-name drift:** if `chrome_network_capture` is missing, check for the
+  split `chrome_network_capture_start/stop` and
+  `chrome_network_debugger_start/stop` tools in the live tool list.
+
+## Upstream source
+
+Vendored verbatim in `../upstream/mcp-chrome/TOOLS.md` (snapshot 1.0.0; no
+`.git` metadata). The live schema above takes precedence where they differ.

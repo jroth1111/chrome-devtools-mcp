@@ -10,7 +10,9 @@ record count. Do not scrape rendered DOM when the app already fetches JSON.
 
 This skill is the control layer distilled from eight dogfooded tools. The
 default is Chrome DevTools MCP; switch tools only for the specific advantage
-listed below. Details for each tool live in `references/`.
+listed below. Details for each tool live in `references/`; verbatim copies of
+the upstream skills/control docs are vendored under `upstream/` (index:
+`upstream/README.md`).
 
 ## Pick the tool
 
@@ -28,6 +30,29 @@ listed below. Details for each tool live in `references/`.
 
 Full comparison and observed timings: `references/tool-matrix.md`.
 Shortest verified route for every tool: `references/happy-paths.md`.
+
+## Method rules worth stealing
+
+- **Start capture at `document_start` / before navigation.** Page-load and
+  SPA-navigation calls are the most valuable and are lost if recording starts
+  after the click (api-reverse-engineer).
+- **Discover, then Full.** Dedup to one entry per `METHOD:URL-without-query` to
+  map the surface; use full per-event capture only for the endpoint being
+  extracted.
+- **Redact session, preserve replay.** Keep `content-type`, `accept`, protocol
+  and client-version headers; redact `cookie`, `authorization`, `csrf-token`,
+  tracking ids and `ses=` query values. Fail closed if redaction config is
+  missing; recurse into nested bodies/arrays; cover `*_token`/`*_secret`.
+- **Hook with breakpoints, not monkeypatches, when stealth matters.** Use
+  `Debugger.setBreakpointOnFunctionCall` + `evaluateOnCallFrame` (ghostwire/
+  Wirebrowser), and verify any reimplementation against a captured corpus plus
+  fresh inputs (`gw_verify`).
+- **Inject `__typename` at capture time for GraphQL** (spectral) so responses
+  carry type information; reject persisted-query hashes only when the client
+  can retry with the full query.
+- **Separate auth acquisition from token state.** Generate an
+  `acquire_token()`/`refresh_token()` script; persist headers/expiry in
+  `token.json`; refresh only when needed.
 
 ## The extraction loop
 
@@ -131,3 +156,4 @@ Shortest verified route for every tool: `references/happy-paths.md`.
 - `references/spectral.md` - SDL/OpenAPI generation and model setup.
 - `references/browser-re-toolkit.md` - snapshot, report, export failures.
 - `references/primitives.md` - webcrack, Wakaru, jsluice, mitmproxy2swagger.
+- `upstream/README.md` - vendored upstream skills/control docs + provenance.

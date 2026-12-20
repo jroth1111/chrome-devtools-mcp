@@ -18,7 +18,18 @@ ELECTRON_ENABLE_LOGGING=1 node_modules/.bin/electron \
 ```
 
 Configure the MCP bearer token in `appsettings.json` (the dogfood token was
-local). Call tools through JSON-RPC at `http://127.0.0.1:17655/mcp`.
+local; upstream default is `127.0.0.1:7655`, dogfood used `17655`). Call tools
+through JSON-RPC at `http://127.0.0.1:17655/mcp`.
+
+Upstream enable path: **Settings -> Application -> MCP server**, enable (token
+generated), copy the `claude mcp add --transport http wirebrowser ...` command,
+then Save. The server is disabled by default, binds `127.0.0.1` only, requires
+the bearer token, and rejects foreign `Host`/`Origin` headers (DNS rebinding /
+web-page requests). Keep it disabled when unused and rotate the token if it
+leaks.
+
+Locations (`line`, `col`) are 1-based and document-relative everywhere, so
+`search_sources` output can be passed as-is to `run_with_hooks`.
 
 ## Capture and source search
 
@@ -53,6 +64,29 @@ If you are scripting it, loop:
 2. Click Continue All in the Wirebrowser window.
 3. Repeat until the count is 0 and the DOM shows the expected rows.
 
+## Hook API (the unique Wirebrowser advantage)
+
+`run_with_hooks` hooks functions, runs a trigger (click or JS expression),
+collects arguments, locals, and return values; handlers can override return
+values and variables, follow a return into the caller (`ctx.followReturn()`),
+and step through code. `save_hooks_script` persists verified hooks as a Node
+Script (Automation -> Node Scripts). The full hook API (handlers, `ctx` members
+per phase, `previousStep`) is vendored verbatim at
+`../upstream/wirebrowser/hook-api.d.ts`.
+
+Key points from the upstream writeup:
+
+- Hooks use CDP breakpoints on live functions, not monkeypatches, so they work
+  inside closures not reachable from `window`.
+- **Async caveat:** `Debugger.setReturnValue` does not propagate across an
+  `await`. When `onLeave` calls `ctx.followReturn()`, a returned promise is
+  followed asynchronously and `onFollow` runs in the caller right after the
+  return.
+- `origin_trace` (BDHS) uses step-out pauses + heap snapshots to find the
+  user-land function that created or mutated a value.
+- `search_live_objects` searches live objects by property, value, or class and
+  can patch them; heap snapshot search covers unreachable V8 values.
+
 ## Observed performance
 
 - Bookings: `navigate` timed out after 30.0 s; total block 34.09 s; after
@@ -79,3 +113,12 @@ for bulk record extraction. For extraction, chrome-devtools-mcp is cleaner.
   `search_sources` first to find the hook point.
 - `search_live_objects` is unreliable on complex SPA objects.
 - No payout-history page was run in dogfood; verify that path separately.
+- `run_with_hooks`, `save_hooks_script`, `origin_trace`, and
+  `search_live_objects` success paths were not exercised end-to-end in dogfood;
+  only source search, request capture, and the failing live-object search were.
+
+## Upstream source
+
+Vendored verbatim in `../upstream/wirebrowser/`: `README.md`,
+`CDP-as-a-Runtime-Instrumentation-Engine.md`, `BDHS-Origin-Trace.md`, and
+`hook-api.d.ts`.

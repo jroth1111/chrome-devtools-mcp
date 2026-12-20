@@ -8,7 +8,8 @@ not a troubleshooting guide; traps stay in the per-tool references and in
 Scope: the 12 projects dogfooded on Booking.com admin on 2026-12-19 — eight
 integrated tools plus four static primitives. "Verified" means the step was run
 against that app (or its HAR replay) during the dogfood; documented-only steps
-are marked.
+are marked. Upstream source skills/control docs are vendored in
+`../upstream/` (index: `../upstream/README.md`).
 
 ## Quick table
 
@@ -18,9 +19,9 @@ are marked.
 | **rever-browser** | sign in once -> `revb run script.mjs` -> `browser_navigate` -> `list_requests` -> `get_request` -> optional `export_har` / `export_client` | body + HAR + Python clients | 16 / 30 / 12 records; HAR 287,579 B; 3 clients; 19.09 s and 33.45 s incl. fixed sleeps |
 | **api-reverse-engineer** | load MV3 extension -> GraphQL preset -> Start -> browse -> Stop -> Download JSONL -> parse `response.body` | compact GraphQL JSONL | 51 rows / 322,658 B; 25 operations; `searchReservations` x2; all 200 |
 | **mcp-chrome** | extension + bridge -> `chrome_network_capture start {needResponseBody:true}` -> interact -> `stop` -> filter `requests` | one JSON capture with bodies | 31 reqs / 8 GraphQL; 33 reqs / 15 GraphQL; 11,938 B body; 496-501 KB output |
-| **ghostwire** | `ghostwire.attach(url)` (or CLI `--out`) -> filter `network` by operation URL + status 200 -> parse `body` | unfiltered forensic dump + selected payloads | 67 / 72 network entries; 9 / 15 GraphQL; 8.01 s / 7.69 s; ~14 MB each |
+| **ghostwire** | `ghostwire.attach(url)` -> filter `network` by operation URL + status 200 -> parse `body` (CLI `--out` upstream) | unfiltered forensic dump + selected payloads | 67 / 72 network entries; 9 / 15 GraphQL; 8.01 s / 7.69 s; ~14 MB each |
 | **Wirebrowser** | launch Electron + MCP -> open page -> click **Continue All** until blocked 0 -> `list_requests` -> `get_request`; source search via `search_sources` | request body + source hit | 21 rows; request 42 = 19,667 B incl. 11,938 B body; payments 50 reqs / 30 payoutDetails; source search 0.04-0.08 s |
-| **Browser.RE Toolkit** | inject `SiteSnapshotter/injector.js` -> `run({mode:"intel"})` -> `exportChunks` -> `SiteReconstructor` | 30-file page inventory + report | 0.1 s / 0.0 s snapshots; 30 files each; reports 1.3-1.5 MB |
+| **Browser.RE Toolkit** | inject `SiteSnapshotter/injector.js` -> `watch()` -> scenario -> `run({mode:"intel"})` -> `exportChunks` -> `SiteReconstructor` | 30-file page inventory + report | 0.1 s / 0.0 s snapshots; 30 files each; reports 1.3-1.5 MB |
 | **spectral** | build capture bundle -> `graphql analyze` -> `openapi analyze` | GraphQL SDL + OpenAPI | SDL 0.898 s / 49 types / 8,177 B; OpenAPI 13.555 s / 7 paths / 232 KB |
 | **webcrack** | `npx webcrack bundle.js -o out/` -> `rg` operation names | decompiled JS tree | 1,255 files / 15.4 MB across 6 bundles; `searchReservations` x4 |
 | **Wakaru** | `wakaru bundle.js -o out/` -> `rg` operation names | decompiled JS tree | 731 files / 6.4 MB; `searchReservations` x3 |

@@ -17,6 +17,48 @@ dump = ghostwire.attach("https://admin.example.com/...")
 returns a JSON-serializable dict. Needs a Chrome process with remote debugging
 (Playwright Chromium worked in dogfood). Save the dump with `json.dump`.
 
+## CLI and MCP (upstream capability; not dogfooded)
+
+```sh
+python3 -m ghostwire https://target/ --seconds 5 --grep token --out trace.json
+python3 -m ghostwire https://target/ --hook 'window.fn' --hook 'enc@@worker.js' --headful
+```
+
+`--hook` accepts a global path (`window.fn`) or `script-name@@worker.js` form.
+`pip install mcp` then `python3 -m ghostwire.mcp_server` exposes 20 tools:
+`gw_attach`, `gw_targets`, `gw_hook`, `gw_captures`, `gw_corpus`, `gw_verify`,
+`gw_objects`, `gw_patch`, `gw_origin`, `gw_follow`, `gw_heapdiff`, `gw_crypto`,
+`gw_strings`, `gw_vm`, `gw_scripts`, `gw_network`, `gw_eval`, `gw_navigate`,
+`gw_save`, `gw_close`. Every capture/corpus/trace is savable to JSON and can be
+reloaded and re-verified offline.
+
+## Verify a reimplementation (the reason ghostwire exists)
+
+Reading obfuscated JS is a hypothesis, not a fact. Capture ground-truth
+input/output pairs, write a candidate reimplementation, then run it in an
+isolated page that cannot see the real function against both the captured
+corpus and fresh live inputs. `gw_verify` returns a structured diff with
+concrete counterexamples; iterate until empty.
+
+```python
+import ghostwire
+with ghostwire.attach("https://target/") as gw:
+    gw.wait(1)
+    gw.hook("window.sign", capture_returns=True, label="sign")
+    gw.wait(3)
+    gw.verify("window.sign", "(u,p)=>btoa(u+':'+(p*7+1))",
+              label="sign", fresh_inputs=[["zoe", 0], ["", 1]])
+    # -> {"verified": false, "mismatches": [{"input": ..., "expected": ..., "got": ...}], ...}
+```
+
+Mechanism: hooks are set with `Debugger.setBreakpointOnFunctionCall` on the
+live function object; it is never replaced or wrapped, so `fn.toString()`
+native-code checks, Proxy traps, and monkeypatch detection do not see it.
+Chrome is driven over `--remote-debugging-pipe` (no open port to discover),
+`evaluateOnCallFrame` reads the real closure, and flat-mode auto-attach follows
+workers and out-of-process iframes. CDP presence is still detectable; this is
+a semi-invisible tracer, not an invisibility guarantee.
+
 ## Extract records
 
 The network list is the useful part:
@@ -58,3 +100,12 @@ hook captures, not just GraphQL. Extraction is fast; post-filtering is required.
 - Only the finance overview page was run for payments, not payout history.
 - Body may be a JSON string or a dict; handle both.
 - Output is unfiltered and contains scripts/headers; redact `ses`/cookies.
+- `gw_verify` and the CLI/MCP tools are upstream capabilities; dogfooding only
+  exercised `ghostwire.attach` on the two replay pages.
+
+## Upstream source
+
+Vendored verbatim in `../upstream/ghostwire/`: `README.md` and
+`obfuscated-recovery.md`. The README references
+`skills/verify-reimplementation/`, which is absent from the repository at
+commit `c3377f8`; the loop above is taken from the README.

@@ -17,6 +17,12 @@ bundle; 50/50 sampled syntax checks OK. Search hits: `searchReservations` 4,
 `paymentOverview` 10, `PayoutHistory` 4, `hotel_account_id` 9,
 `dml/graphql` 6.
 
+Upstream requires Node 22 or 24 (webcrack depends on `isolated-vm`, which warns
+against odd-numbered Node releases). CLI supports `webcrack input.js` to stdout
+or `webcrack bundle.js -o output-dir`; API is
+`const result = await webcrack(input); await result.save('output-dir')`.
+README vendored at `../upstream/primitives/webcrack-README.md`.
+
 Use when you need readable source from minified/webpack chunks. It does not
 give you network records.
 
@@ -55,6 +61,10 @@ uvx --from . mitmproxy2swagger -i bookings.har -o openapi.yaml \
   -p https://admin.booking.com
 # edit x-path-templates, then rerun
 ```
+`--examples` adds request/response examples and `--headers` adds headers; both
+can leak tokens/passwords/PII into the schema. Pass 2 does not overwrite
+existing endpoint descriptions; delete them first if you want regeneration.
+README vendored at `../upstream/primitives/mitmproxy2swagger-README.md`.
 
 Dogfood: merged bookings + payments + payouts HARs; **7 paths**, OpenAPI
 3.0.0, **44,170 B** YAML. GraphQL is modeled as POST `/dml/graphql.json` with

@@ -6,6 +6,36 @@ the MAIN world, and streams entries to the service worker/OPFS. The
 `preset: graphql` mode matches `/graphql` in the URL and drops static/document
 noise.
 
+## Method (from the upstream agent skill)
+
+- Capture from `document_start`; page-load and SPA-navigation calls are the
+  highest-value endpoints. If recording starts on click, bootstrap calls are
+  lost.
+- Use **Discover** (dedup, one entry per `METHOD:URL-without-query`) for the
+  surface map; use **Full** per-event capture for variations of one endpoint.
+- Map auth by mechanism (header, cookie, body token) and keep the mechanism
+  separate from the concrete secret. Cookies (`li_at`, `JSESSIONID`) are
+  forbidden headers and do not appear in `fetch` capture; read them from
+  `chrome.cookies`.
+- Map pagination (start/count, cursor, page number, response `next` links) and
+  capture at least two pages.
+- Record protocol/version constants (`x-restli-protocol-version`,
+  clientVersion) as replay-required, not secrets.
+
+## Redaction rules
+
+- **Session vs replay:** redact what identifies the capturer; preserve what
+  the endpoint needs to respond. Use partial redaction when one header mixes
+  both (e.g. `x-li-track` clientVersion + trackingId).
+- **Fail closed:** if the redaction config fails to load, do not capture; no
+  permissive fallback.
+- **Recurse:** redact nested bodies/arrays (`included[]`), not just top-level
+  keys. Cover known keys plus `*_token` and `*_secret` families.
+- **One source of truth:** presets and redaction lists live in
+  `src/capture-config.js`; popup/content consume them.
+- **Audit every shared capture:** no csrf-token, cookies, authorization,
+  trackingId, or nested secrets.
+
 ## Install and capture
 
 1. Load the unpacked extension (or install from the Chrome Web Store; dogfood
@@ -60,6 +90,13 @@ The separately stored `searchReservations-responses.jsonl` preserved
   `cookie`), not substrings like `code`;
 - redact `ses=` query values in `request.url` (and referer if present);
 - keep business fields (`currencyCode`, `countryCode`, `propertyCountryCode`).
+
+## Upstream source
+
+Vendored verbatim in `../upstream/api-reverse-engineer/`:
+`api-reverse-engineer.md` (method), `chrome-mv3-extension-engineer.md` (MV3
+engine seams: service-worker sleep, OPFS, message contracts), and
+`levantamiento-2026-06-24.md` (the verified bug inventory both agents read).
 
 ## Limits
 
