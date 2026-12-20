@@ -120,6 +120,7 @@ The package includes [skills](./skills) that teach your agent how to use Chrome 
 | Skill                                                     | Use it to                                         |
 | --------------------------------------------------------- | ------------------------------------------------- |
 | [`chrome-devtools`](./skills/chrome-devtools)             | Debug and automate pages with the MCP tools.      |
+| [`api-reverse-engineering`](./skills/api-reverse-engineering) | Reverse-engineer APIs and extract wire records.   |
 | [`chrome-devtools-cli`](./skills/chrome-devtools-cli)     | Run the CLI and write shell scripts with it.      |
 | [`a11y-debugging`](./skills/a11y-debugging)               | Audit and fix accessibility issues.               |
 | [`cookie-debugging`](./skills/cookie-debugging)           | Debug cookies, sessions, and authentication.      |

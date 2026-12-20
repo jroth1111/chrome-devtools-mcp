@@ -1,0 +1,131 @@
+---
+name: api-reverse-engineering
+description: Reverse-engineer a live web app's API and extract exact records (GraphQL/REST JSON) from authenticated pages while discarding page noise. Use when asked to break through a page, harvest API responses, capture endpoints, generate a client, or export records from a browser app.
+---
+
+# API Reverse Engineering
+
+**Goal:** obtain the exact wire payloads, normalize the records, and prove the
+record count. Do not scrape rendered DOM when the app already fetches JSON.
+
+This skill is the control layer distilled from eight dogfooded tools. The
+default is Chrome DevTools MCP; switch tools only for the specific advantage
+listed below. Details for each tool live in `references/`.
+
+## Pick the tool
+
+| Situation | Use | Why |
+|---|---|---|
+| Clean wire capture; exact response bodies; scriptable extraction | **chrome-devtools-mcp** (default) | Direct CDP, no redaction, `get_network_request` saves exact body. |
+| All-in-one browser: capture + inspect + HAR + Python client | **rever-browser** | Built-in network store and `export_client`; no extension. |
+| Passive, compact GraphQL JSONL while you click the app | **api-reverse-engineer** | MAIN-world fetch/XHR hook; drops static noise; fix its redaction first. |
+| One-window capture with response bodies | **mcp-chrome** | `chrome_network_capture` with `needResponseBody: true`. |
+| Inspect source/live JS to find an operation or signing function | **Wirebrowser** | Sub-0.1 s source search; release its interceptor first. |
+| Runtime + hooks + scripts + network in one dump | **ghostwire** | One attach, ~8 s, 14 MB unfiltered forensic JSON. |
+| Infer GraphQL SDL or OpenAPI docs from traces | **spectral** | Deterministic SDL; LLM-assisted OpenAPI. Not a row extractor. |
+| Fast page/site inventory (forms, storage, endpoints, modules) | **Browser.RE Toolkit** | ~0.1 s broad snapshot; collapses GraphQL to one endpoint. |
+| Static JS/HAR analysis | **webcrack**, **Wakaru**, **jsluice**, **mitmproxy2swagger** | Bundle unpacking, URL/secret grep, HAR-to-OpenAPI. |
+
+Full comparison and observed timings: `references/tool-matrix.md`.
+
+## The extraction loop
+
+### 1. Scope before capture
+
+- Identify the operation(s) that carry the records: open DevTools Network,
+  filter Fetch/XHR, click through the page, note `operationName`, URL, status,
+  response size, and the UI count the user expects.
+- Record the filters: date range, property, pagination, toggles. Some queries
+  fire only after a control changes (Booking.com payouts needed the date
+  selector changed from `THIS_YEAR` to `LAST_YEAR`).
+- Save a baseline HAR or response JSON. Never use the UI count as the only
+  evidence; compare raw payload counts to it.
+- Know where auth lives (cookies, `ses` query token, CSRF header). Do not print
+  session tokens in the final output.
+
+### 2. Capture
+
+- Prefer CDP/extension capture that stores exact response bodies. Do not rely
+  on DOM scraping for records that are already JSON.
+- Filter to `xhr`/`fetch` and the operation URL. Pending requests appear in
+  lists; filter by `status` or wait for completion.
+- Wait for the page to finish rendering **and** for the operation to fire.
+  Fixed sleeps are a last resort; poll the network list with a bounded timeout.
+- Save each body to its own file; keep raw and normalized copies.
+
+### 3. Extract
+
+- Parse `data.<operation>` (GraphQL) or the documented JSON path. Do not
+  regex a pretty-printed body.
+- Normalize records into JSONL/CSV with stable field names and a dedupe key
+  (reservation id, payout id, property id + period).
+- Keep provenance per record: operation name, source request id, captured
+  URL (with token redacted), capture timestamp.
+- Preserve business codes (`currencyCode`, `countryCode`) verbatim. Redact only
+  credentials.
+
+### 4. Verify
+
+- Count raw records, unique records, and expected UI records. Explain any gap.
+- Re-run the authoritative read after extraction and compare against the spec.
+- Check a negative case: missing fields, empty page, wrong date range, or a
+  redacted `currencyCode` must be visible in the output.
+- For paginated endpoints, verify `totalRecords`/page cursors and that all
+  pages were fetched.
+
+### 5. Package
+
+- Deliver: raw response files, normalized JSONL/CSV, extraction script, and a
+  short evidence note (operation, bytes, record count, filter, timestamp).
+- Strip `ses=...`, cookie values, and CSRF tokens from shared output.
+
+## Hard-won gotchas
+
+- **chrome-devtools-mcp:** the main skill says use `filePath` for large output,
+  but the body export parameter is `get_network_request`'s
+  `responseFilePath` (named in the CLI reference, not the main MCP skill).
+  Use `resourceTypes: ['xhr', 'fetch']`, `pageSize: 200`, and `pageIdx` for
+  pagination. `get_network_request` with `reqid` is effectively instant.
+- **api-reverse-engineer:** its default redaction list matches any key
+  containing `code`, corrupting `currencyCode` (32×), `countryCode` (25×), and
+  `propertyCountryCode` (1×) on Booking.com, while leaving the `ses` query token
+  unredacted. Fix the config before production use.
+- **mcp-chrome:** pass `needResponseBody: true`; the server records
+  `backend: "debugger"` automatically. The URL pattern must be valid
+  (`http://localhost:...`, not `http://www.127.0.0.1:...`). Filter the returned
+  `requests` to `/dml/graphql.json`.
+- **Wirebrowser:** the request interceptor blocks outgoing requests by default;
+  `navigate` can time out after 30 s until blocked requests are released. The
+  11 MCP tools do not expose `continue_all`; click **Continue All** in the UI
+  (our bookings release took 17.71 s over 8 rounds). `search_live_objects`
+  failed on Booking.com; `search_sources` is fast.
+- **ghostwire:** output is a 14 MB forensic dump. `captures` are runtime hook
+  captures, not clean records; filter `network` to GraphQL and parse `body`.
+- **spectral:** GraphQL SDL is deterministic (~0.9 s); OpenAPI uses an LLM
+  (~13.6 s). It produces schema, not rows. The default
+  `claude-sonnet-4-5-20250929` was retired; set a current model.
+- **Browser.RE Toolkit:** `SiteSnapshotter` is ~0.1 s, but `endpoints.json`
+  collapses every GraphQL operation to `/dml/graphql.json`. TypeScript SDK and
+  mock-server zip generation require `pwsh`; both failed without it.
+- **rever-browser:** `revb skill` failed ENOENT in the packaged build; read
+  `skills/rever/cli.md` from the repo. Six `bp_*` breakpoint tools are marked
+  nonfunctional. `list_requests` has a default limit; paginate.
+- **API reverse engineering extension:** `api-reverse-engineer` is a Chrome MV3
+  extension. Its `preset: graphql` filters to `/graphql` in the URL. Capture
+  rows are JSONL with `request`, `response`, `duration_ms`.
+- **Auth/redaction:** never leak `ses` or cookie values. `export_client` and
+  `scan_secrets` mask secrets; `get_request` may return raw headers.
+
+## References
+
+- `references/tool-matrix.md` - ranked comparison, timings, output sizes.
+- `references/chrome-devtools-mcp.md` - default CDP workflow and tool params.
+- `references/rever-browser.md` - Rever CLI and export client.
+- `references/api-reverse-engineer.md` - extension capture, JSONL schema,
+  redaction fix.
+- `references/mcp-chrome.md` - debugger capture and URL-pattern gotchas.
+- `references/wirebrowser.md` - source search and interceptor release.
+- `references/ghostwire.md` - attach, network filtering, hook captures.
+- `references/spectral.md` - SDL/OpenAPI generation and model setup.
+- `references/browser-re-toolkit.md` - snapshot, report, export failures.
+- `references/primitives.md` - webcrack, Wakaru, jsluice, mitmproxy2swagger.
