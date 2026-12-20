@@ -14,10 +14,78 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import capture_tools
 import extract_network
 import graphql_sdl
 import har_replay
 import redact
+
+
+def _conformance_fixture() -> dict:
+    return {
+        "log": {
+            "version": "1.2",
+            "entries": [
+                {
+                    "request": {
+                        "method": "POST",
+                        "url": "https://app.test/graphql",
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "postData": {
+                            "mimeType": "application/json",
+                            "text": json.dumps(
+                                {
+                                    "operationName": "GetItems",
+                                    "query": "query GetItems { items { id name } }",
+                                    "variables": {},
+                                }
+                            ),
+                        },
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "content": {
+                            "mimeType": "application/json",
+                            "text": json.dumps(
+                                {"data": {"items": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]}}
+                            ),
+                        },
+                    },
+                },
+                {
+                    "request": {
+                        "method": "POST",
+                        "url": "https://app.test/api/mutate",
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "postData": {
+                            "mimeType": "application/json",
+                            "text": json.dumps({"action": "update", "id": 1}),
+                        },
+                    },
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "content": {
+                            "mimeType": "application/json",
+                            "text": json.dumps({"ok": True, "updated": 1}),
+                        },
+                    },
+                },
+                {
+                    "request": {"method": "GET", "url": "https://app.test/api/items", "headers": []},
+                    "response": {
+                        "status": 200,
+                        "headers": [{"name": "Content-Type", "value": "application/json"}],
+                        "content": {
+                            "mimeType": "application/json",
+                            "text": json.dumps({"items": [{"id": 1}]}),
+                        },
+                    },
+                },
+            ],
+        }
+    }
 
 
 def _har_fixture() -> dict:
@@ -247,6 +315,120 @@ class ToolkitTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_manifest_verify_diff_and_conformance(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "cap"
+            (root / "redacted").mkdir(parents=True)
+            (root / "capture.json").write_text('{"ok": true}', encoding="utf-8")
+            (root / "redacted" / "capture.json").write_text('{"ok": true}', encoding="utf-8")
+            manifest = {
+                "schema": capture_tools.MANIFEST_SCHEMA,
+                "verification": {"ok": True, "checks": [{"name": "capture", "ok": True}]},
+                "rawFiles": [capture_tools.file_record(root, root / "capture.json")],
+                "redactedFiles": [
+                    capture_tools.file_record(root, root / "redacted" / "capture.json")
+                ],
+            }
+            (root / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertTrue(capture_tools.verify_capture(root)["ok"])
+            self.assertTrue(capture_tools.verify_capture(root / "manifest.json")["ok"])
+
+            (root / "capture.json").write_text('{"ok": false}', encoding="utf-8")
+            tampered = capture_tools.verify_capture(root)
+            self.assertFalse(tampered["ok"])
+            self.assertTrue(any("sha256 mismatch" in item for item in tampered["failures"]), tampered)
+
+            # Negative: missing manifest, escaping path, and failed verification.
+            self.assertFalse(capture_tools.verify_capture(Path(td) / "missing")["ok"])
+            escape = dict(manifest)
+            escape["rawFiles"] = [{"path": "../outside", "bytes": 1, "sha256": "x"}]
+            (root / "manifest.json").write_text(json.dumps(escape), encoding="utf-8")
+            escaped = capture_tools.verify_capture(root)
+            self.assertFalse(escaped["ok"])
+            self.assertTrue(any("escapes" in item for item in escaped["failures"]), escaped)
+
+            failed = dict(manifest)
+            failed["verification"] = {"ok": False, "checks": [{"name": "x", "ok": False}]}
+            (root / "manifest.json").write_text(json.dumps(failed), encoding="utf-8")
+            self.assertFalse(capture_tools.verify_capture(root)["ok"])
+
+        with tempfile.TemporaryDirectory() as td:
+            base_path = Path(td) / "base.har"
+            same_path = Path(td) / "same.har"
+            changed_path = Path(td) / "changed.har"
+            fixture = _har_fixture()
+            fixture["log"]["entries"][2]["response"]["content"]["text"] = json.dumps(
+                {"data": {"items": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]}}
+            )
+            base_path.write_text(json.dumps(fixture), encoding="utf-8")
+            same_path.write_text(json.dumps(fixture), encoding="utf-8")
+            same = capture_tools.diff_captures(base_path, same_path)
+            self.assertFalse(same["changed"])
+            self.assertFalse(same["breaking"])
+
+            changed = json.loads(json.dumps(fixture))
+            gql = changed["log"]["entries"][2]
+            gql["response"]["content"]["text"] = json.dumps({"data": {"items": [{"id": 1}]}})
+            changed_path.write_text(json.dumps(changed), encoding="utf-8")
+            diff = capture_tools.diff_captures(base_path, changed_path)
+            self.assertTrue(diff["changed"])
+            self.assertTrue(diff["breaking"])
+            self.assertIn("fields_removed", diff["breaking_reasons"])
+            self.assertIn("counts_decreased", diff["breaking_reasons"])
+            self.assertIn("name", diff["fields_removed"]["GetItems"])
+            self.assertFalse(diff["ok"])
+
+            removed = json.loads(json.dumps(fixture))
+            removed["log"]["entries"] = [
+                item for item in removed["log"]["entries"] if "postData" not in item["request"]
+                or "GetItems" not in item["request"]["postData"].get("text", "")
+            ]
+            removed_path = Path(td) / "removed.har"
+            removed_path.write_text(json.dumps(removed), encoding="utf-8")
+            removed_diff = capture_tools.diff_captures(base_path, removed_path)
+            self.assertIn("GetItems", removed_diff["operations_removed"])
+            self.assertIn("operations_removed", removed_diff["breaking_reasons"])
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "conformance.har"
+            path.write_text(json.dumps(_conformance_fixture()), encoding="utf-8")
+            result = capture_tools.replay_conformance(path, expect={"GetItems": 2})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["checked"], 3, result)
+            self.assertEqual(result["failed"], 0, result)
+            self.assertTrue(all(item["ok"] for item in result["results"]), result)
+
+            bad_expect = capture_tools.replay_conformance(path, expect="GetItems=3")
+            self.assertFalse(bad_expect["ok"])
+            self.assertTrue(any("expectation" in item for item in bad_expect["failures"]), bad_expect)
+
+            only_gql = capture_tools.replay_conformance(path, operation="GetItems")
+            self.assertTrue(only_gql["ok"], only_gql)
+            self.assertEqual(only_gql["checked"], 1, only_gql)
+
+            # Negative: two GraphQL responses share an operationName; replay
+            # returns the first for both, so the second must mismatch.
+            duplicate = _conformance_fixture()
+            first = duplicate["log"]["entries"][0]
+            second = json.loads(json.dumps(first))
+            second["response"]["content"]["text"] = json.dumps(
+                {"data": {"items": [{"id": 9, "name": "other"}]}}
+            )
+            duplicate["log"]["entries"].insert(1, second)
+            dup_path = Path(td) / "duplicate.har"
+            dup_path.write_text(json.dumps(duplicate), encoding="utf-8")
+            mismatch = capture_tools.replay_conformance(dup_path, operation="GetItems")
+            self.assertFalse(mismatch["ok"], mismatch)
+            self.assertGreaterEqual(mismatch["failed"], 1, mismatch)
+            self.assertTrue(any("mismatch" in item for item in mismatch["failures"]), mismatch)
+
+            with self.assertRaises(ValueError):
+                capture_tools.replay_conformance(path, expect="GetItems=abc")
+            self.assertEqual(capture_tools.parse_expectations({"GetItems": 2}), {"GetItems": 2})
+            self.assertEqual(capture_tools.parse_expectations(["GetItems=2"]), {"GetItems": 2})
+            with self.assertRaises(ValueError):
+                capture_tools.parse_expectations(["GetItems"])
 
     def test_graphql_sdl_and_malformed(self) -> None:
         cap = extract_network.Capture(

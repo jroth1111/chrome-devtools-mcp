@@ -46,11 +46,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import capture_tools
 import extract_network
 import graphql_sdl
 import redact
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -581,6 +582,356 @@ def _safe_filename(url: str, script_id: str, used: set[str]) -> str:
     return name
 
 
+_SESSION_COOKIE_NAMES = frozenset({"ses", "session", "sessionid", "sid", "sessiontoken"})
+
+
+def load_storage_state(
+    source: str | Path | list[Any] | dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load Playwright storage state or a cookie list into CDP-ready pieces.
+
+    Returns ``(cookies, origins)`` where ``origins`` is a list of
+    ``{"origin": str, "localStorage": [{"name": str, "value": str}, ...]}``.
+    """
+    if source is None:
+        return [], []
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            raise ValueError(f"cannot read storage state {path}: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid storage state JSON {path}: {exc}") from exc
+    else:
+        doc = source
+    if isinstance(doc, list):
+        raw_cookies, raw_origins = doc, []
+    elif isinstance(doc, dict) and "cookies" in doc:
+        raw_cookies = doc.get("cookies") or []
+        raw_origins = doc.get("origins") or []
+    elif isinstance(doc, dict) and "name" in doc and "value" in doc:
+        raw_cookies, raw_origins = [doc], []
+    else:
+        raise ValueError("storage state must be a Playwright state object, cookie list, or single cookie")
+    if not isinstance(raw_cookies, list):
+        raise ValueError("storage state cookies must be a list")
+    if not isinstance(raw_origins, list):
+        raise ValueError("storage state origins must be a list")
+
+    cookies: list[dict[str, Any]] = []
+    for raw in raw_cookies:
+        if not isinstance(raw, dict):
+            continue
+        name = raw.get("name")
+        value = raw.get("value")
+        if not isinstance(name, str) or value is None:
+            continue
+        cookie: dict[str, Any] = {"name": name, "value": str(value)}
+        if raw.get("url"):
+            cookie["url"] = str(raw["url"])
+        else:
+            domain = raw.get("domain")
+            if not isinstance(domain, str) or not domain:
+                continue
+            cookie["domain"] = domain
+            cookie["path"] = str(raw.get("path") or "/")
+        for key in ("secure", "httpOnly"):
+            if isinstance(raw.get(key), bool):
+                cookie[key] = raw[key]
+        same_site = raw.get("sameSite")
+        if isinstance(same_site, str) and same_site in {"Strict", "Lax", "None"}:
+            cookie["sameSite"] = same_site
+        expires = raw.get("expires", raw.get("expirationDate"))
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0:
+            cookie["expires"] = float(expires)
+        cookies.append(cookie)
+
+    origins: list[dict[str, Any]] = []
+    for raw in raw_origins:
+        if not isinstance(raw, dict) or not isinstance(raw.get("origin"), str):
+            continue
+        items: list[dict[str, str]] = []
+        local_storage = raw.get("localStorage")
+        if isinstance(local_storage, dict):
+            local_storage = [{"name": k, "value": v} for k, v in local_storage.items()]
+        if isinstance(local_storage, list):
+            for item in local_storage:
+                if isinstance(item, dict) and isinstance(item.get("name"), str) and item.get("value") is not None:
+                    items.append({"name": item["name"], "value": str(item["value"])})
+        origins.append({"origin": raw["origin"], "localStorage": items})
+    return cookies, origins
+
+
+def _storage_state_script(origins: list[dict[str, Any]]) -> str | None:
+    payload: dict[str, list[list[str]]] = {}
+    for origin in origins:
+        items = origin.get("localStorage")
+        if not isinstance(items, list) or not items:
+            continue
+        payload[str(origin["origin"])] = [
+            [str(item.get("name")), str(item.get("value"))]
+            for item in items
+            if isinstance(item, dict) and item.get("name") is not None
+        ]
+    if not payload:
+        return None
+    return (
+        "(function () { var states = "
+        + json.dumps(payload, ensure_ascii=False)
+        + "; try { var items = states[location.origin]; if (items) { for (var i = 0; i < items.length; i++) localStorage.setItem(items[i][0], items[i][1]); } } catch (e) {} })();"
+    )
+
+
+def _apply_storage_state(client: CDPClient, state: Any) -> tuple[int, int]:
+    cookies, origins = load_storage_state(state)
+    if cookies:
+        client.send("Network.setCookies", {"cookies": cookies})
+    script = _storage_state_script(origins)
+    if script:
+        client.send("Page.addScriptToEvaluateOnNewDocument", {"source": script})
+    return len(cookies), len(origins)
+
+
+def _capture_storage_state(client: CDPClient) -> dict[str, Any]:
+    try:
+        cookies = client.send("Network.getAllCookies").get("cookies") or []
+    except CDPError:
+        cookies = []
+    clean_cookies = []
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        item = {
+            "name": cookie.get("name"),
+            "value": cookie.get("value"),
+            "domain": cookie.get("domain"),
+            "path": cookie.get("path") or "/",
+            "expires": cookie.get("expires", -1),
+            "httpOnly": bool(cookie.get("httpOnly")),
+            "secure": bool(cookie.get("secure")),
+        }
+        if cookie.get("sameSite") in {"Strict", "Lax", "None"}:
+            item["sameSite"] = cookie["sameSite"]
+        if item["name"] is not None and item["value"] is not None:
+            clean_cookies.append(item)
+    origins: list[dict[str, Any]] = []
+    try:
+        local = client.evaluate(
+            "(() => { try { return {origin: location.origin, items: Object.entries(localStorage)}; } catch (e) { return null; } })()"
+        )
+    except CDPError:
+        local = None
+    if isinstance(local, dict) and isinstance(local.get("items"), list):
+        origins.append(
+            {
+                "origin": local.get("origin") or "",
+                "localStorage": [
+                    {"name": str(pair[0]), "value": str(pair[1])}
+                    for pair in local["items"]
+                    if isinstance(pair, list) and len(pair) == 2
+                ],
+            }
+        )
+    return {"cookies": clean_cookies, "origins": origins}
+
+
+def _entry_operation_name(entry: dict[str, Any]) -> str | None:
+    post_data = entry.get("postData")
+    if not isinstance(post_data, str):
+        request = entry.get("request")
+        if isinstance(request, dict):
+            post_data = request.get("postData")
+    if not isinstance(post_data, str) or not post_data.strip():
+        return None
+    try:
+        payload = json.loads(post_data)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("operationName"), str):
+        return payload["operationName"] or None
+    return None
+
+
+def _session_tokens(entries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    values: set[str] = set()
+    names: set[str] = set()
+
+    def scan_query(url: str) -> None:
+        try:
+            query = urllib.parse.urlsplit(url).query
+        except ValueError:
+            return
+        for key, value in urllib.parse.parse_qsl(query, keep_blank_values=True):
+            norm = re.sub(r"[^a-z0-9]", "", key.lower())
+            if norm in _SESSION_COOKIE_NAMES and value:
+                names.add(norm)
+                values.add(value)
+
+    def scan_cookie_header(value: str) -> None:
+        for part in value.split(";"):
+            if "=" not in part:
+                continue
+            key, raw = part.split("=", 1)
+            norm = re.sub(r"[^a-z0-9]", "", key.strip().lower())
+            if norm in _SESSION_COOKIE_NAMES and raw.strip():
+                names.add(norm)
+                values.add(raw.strip())
+
+    for entry in entries.values():
+        scan_query(str(entry.get("url") or ""))
+        for key, value in (entry.get("headers") or {}).items():
+            if str(key).lower() == "cookie":
+                scan_cookie_header(str(value))
+        for key, value in (entry.get("responseHeaders") or {}).items():
+            if str(key).lower() == "set-cookie":
+                scan_cookie_header(str(value))
+    return {
+        "cookie_names": sorted(names),
+        "distinct_tokens": len(values),
+        "rotated": len(values) > 1,
+    }
+
+
+def _redact_har_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    out = json.loads(json.dumps(doc, ensure_ascii=False))
+    entries = out.get("log", {}).get("entries") if isinstance(out.get("log"), dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for side in ("request", "response"):
+                obj = entry.get(side)
+                if not isinstance(obj, dict):
+                    continue
+                if isinstance(obj.get("url"), str):
+                    obj["url"] = redact.redact_url(obj["url"])
+                headers = obj.get("headers")
+                if isinstance(headers, list):
+                    for header in headers:
+                        if not isinstance(header, dict):
+                            continue
+                        name = str(header.get("name") or "")
+                        if redact.is_sensitive_key(name):
+                            header["value"] = redact.REDACTED
+                        elif isinstance(header.get("value"), str):
+                            header["value"] = redact.redact_string(header["value"])
+                if side == "request":
+                    query_string = obj.get("queryString")
+                    if isinstance(query_string, list):
+                        for item in query_string:
+                            if isinstance(item, dict) and redact.is_sensitive_key(str(item.get("name") or "")):
+                                item["value"] = redact.REDACTED
+                    post_data = obj.get("postData")
+                    if isinstance(post_data, dict) and isinstance(post_data.get("text"), str):
+                        post_data["text"] = redact.redact_text(post_data["text"])
+                else:
+                    content = obj.get("content")
+                    if isinstance(content, dict) and isinstance(content.get("text"), str):
+                        content["text"] = redact.redact_text(content["text"])
+    return redact.redact_obj(out)
+
+
+def _redact_storage_state(state: dict[str, Any]) -> dict[str, Any]:
+    out = json.loads(json.dumps(state, ensure_ascii=False))
+    for cookie in out.get("cookies") or []:
+        if isinstance(cookie, dict) and "value" in cookie:
+            cookie["value"] = redact.REDACTED
+    for origin in out.get("origins") or []:
+        if not isinstance(origin, dict):
+            continue
+        items = origin.get("localStorage")
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if redact.is_sensitive_key(str(item.get("name") or "")):
+                    item["value"] = redact.REDACTED
+    return out
+
+
+def _redact_capture_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    out = json.loads(json.dumps(doc, ensure_ascii=False))
+    for request in out.get("requests") or []:
+        if not isinstance(request, dict):
+            continue
+        if isinstance(request.get("url"), str):
+            request["url"] = redact.redact_url(request["url"])
+        for key in ("requestBody", "responseBody"):
+            if isinstance(request.get(key), str):
+                request[key] = redact.redact_text(request[key])
+    for socket_info in out.get("webSockets") or []:
+        if not isinstance(socket_info, dict):
+            continue
+        for frame in socket_info.get("frames") or []:
+            if isinstance(frame, dict) and isinstance(frame.get("payloadData"), str):
+                payload = frame["payloadData"]
+                if payload.lstrip().startswith(("{", "[")):
+                    frame["payloadData"] = redact.redact_text(payload)
+                else:
+                    frame["payloadData"] = redact.redact_string(payload)
+    return redact.redact_obj(out)
+
+
+def _write_manifest(
+    out: Path,
+    *,
+    kind: str,
+    url: str,
+    title: str,
+    captured_at: str,
+    request_count: int,
+    duration_ms: float,
+    operations: list[str],
+    records: dict[str, Any],
+    expected: dict[str, int],
+    session: dict[str, Any] | None,
+    web_sockets: list[dict[str, Any]] | None,
+    event_sources: list[dict[str, Any]] | None,
+    sources: dict[str, Any] | None,
+    verification: dict[str, Any],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    raw_files = capture_tools.manifest_file_records(out)
+    redacted_dir = out / "redacted"
+    redacted_files: list[dict[str, Any]] = []
+    if redacted_dir.is_dir():
+        for path in sorted(redacted_dir.rglob("*")):
+            if path.is_file():
+                redacted_files.append(capture_tools.file_record(out, path))
+    manifest: dict[str, Any] = {
+        "schema": capture_tools.MANIFEST_SCHEMA,
+        "generatedBy": f"cdp_toolkit {__version__}",
+        "kind": kind,
+        "capturedAt": captured_at,
+        "url": redact.redact_url(url),
+        "title": title,
+        "requestCount": request_count,
+        "durationMs": round(duration_ms, 1),
+        "operations": operations,
+        "records": records,
+        "expected": expected,
+        "session": session,
+        "webSockets": {
+            "count": len(web_sockets or []),
+            "frameCount": sum(len(item.get("frames") or []) for item in (web_sockets or [])),
+        },
+        "eventSources": {
+            "count": len(event_sources or []),
+            "eventCount": sum(len(item.get("events") or []) for item in (event_sources or [])),
+        },
+        "sources": sources,
+        "verification": verification,
+        "rawFiles": raw_files,
+        "redactedFiles": redacted_files,
+    }
+    if extra:
+        manifest.update(extra)
+    manifest_path = out / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest
+
+
 def capture_page(
     url: str,
     out_dir: str | Path,
@@ -593,6 +944,15 @@ def capture_page(
     save_sources: bool = True,
     reuse_page: bool = False,
     target_url: str | None = None,
+    storage_state: str | Path | list[Any] | dict[str, Any] | None = None,
+    storage_state_out: str | Path | None = None,
+    extra_headers: dict[str, str] | None = None,
+    wait_for_operation: str | None = None,
+    wait_for_operation_timeout: float | None = None,
+    expected: dict[str, int] | list[str] | str | None = None,
+    strict: bool = False,
+    navigate: bool = True,
+    action_js: str | None = None,
 ) -> dict[str, Any]:
     """Capture a page from ``document_start`` and write HAR + artifacts."""
     out = Path(out_dir)
@@ -622,11 +982,73 @@ def capture_page(
         entries: dict[str, dict[str, Any]] = {}
         scripts: dict[str, dict[str, Any]] = {}
         exceptions: list[dict[str, Any]] = []
+        web_sockets: dict[str, dict[str, Any]] = {}
+        event_sources: dict[str, dict[str, Any]] = {}
         loaded = threading.Event()
         last_activity = [time.time()]
+        expectations = capture_tools.parse_expectations(expected)
 
         def touch() -> None:
             last_activity[0] = time.time()
+
+        def on_ws_created(params: dict[str, Any]) -> None:
+            touch()
+            request_id = str(params.get("requestId") or "")
+            if request_id:
+                web_sockets[request_id] = {
+                    "requestId": request_id,
+                    "url": params.get("url") or "",
+                    "frames": [],
+                    "closed": False,
+                    "errors": [],
+                }
+
+        def on_ws_frame(direction: str) -> Callable[[dict[str, Any]], None]:
+            def handler(params: dict[str, Any]) -> None:
+                touch()
+                request_id = str(params.get("requestId") or "")
+                socket_info = web_sockets.setdefault(
+                    request_id,
+                    {"requestId": request_id, "url": "", "frames": [], "closed": False, "errors": []},
+                )
+                frame = params.get("response") if isinstance(params.get("response"), dict) else {}
+                socket_info["frames"].append(
+                    {
+                        "direction": direction,
+                        "timestamp": params.get("timestamp"),
+                        "opcode": frame.get("opcode"),
+                        "payloadData": frame.get("payloadData"),
+                    }
+                )
+
+            return handler
+
+        def on_ws_closed(params: dict[str, Any]) -> None:
+            touch()
+            request_id = str(params.get("requestId") or "")
+            if request_id in web_sockets:
+                web_sockets[request_id]["closed"] = True
+
+        def on_ws_error(params: dict[str, Any]) -> None:
+            touch()
+            request_id = str(params.get("requestId") or "")
+            if request_id in web_sockets:
+                web_sockets[request_id]["errors"].append(params.get("errorMessage") or "websocket error")
+
+        def on_sse(params: dict[str, Any]) -> None:
+            touch()
+            request_id = str(params.get("requestId") or "")
+            source_info = event_sources.setdefault(
+                request_id, {"requestId": request_id, "url": "", "events": []}
+            )
+            source_info["events"].append(
+                {
+                    "timestamp": params.get("timestamp"),
+                    "eventName": params.get("eventName"),
+                    "eventId": params.get("eventId"),
+                    "data": params.get("data"),
+                }
+            )
 
         def on_request(params: dict[str, Any]) -> None:
             touch()
@@ -695,6 +1117,12 @@ def capture_page(
         client.on("Network.responseReceived", on_response)
         client.on("Network.loadingFinished", on_finished)
         client.on("Network.loadingFailed", on_failed)
+        client.on("Network.webSocketCreated", on_ws_created)
+        client.on("Network.webSocketFrameSent", on_ws_frame("sent"))
+        client.on("Network.webSocketFrameReceived", on_ws_frame("received"))
+        client.on("Network.webSocketClosed", on_ws_closed)
+        client.on("Network.webSocketFrameError", on_ws_error)
+        client.on("Network.eventSourceMessageReceived", on_sse)
         client.on("Page.loadEventFired", lambda _p: loaded.set())
         client.on("Runtime.exceptionThrown", lambda p: exceptions.append(p))
         if save_sources:
@@ -705,11 +1133,37 @@ def capture_page(
         client.send("Runtime.enable")
         if save_sources:
             client.send("Debugger.enable")
-        navigation = client.send("Page.navigate", {"url": url})
-        if navigation.get("errorText"):
-            raise CDPError(f"navigation failed: {navigation['errorText']}")
-        if not loaded.wait(timeout):
-            raise CDPError(f"timed out after {timeout:.1f}s waiting for load event")
+        if extra_headers:
+            client.send("Network.setExtraHTTPHeaders", {"headers": {str(k): str(v) for k, v in extra_headers.items()}})
+        applied_cookies = 0
+        applied_origins = 0
+        if storage_state is not None:
+            applied_cookies, applied_origins = _apply_storage_state(client, storage_state)
+        action_result: Any = None
+        if navigate:
+            navigation = client.send("Page.navigate", {"url": url})
+            if navigation.get("errorText"):
+                raise CDPError(f"navigation failed: {navigation['errorText']}")
+            if not loaded.wait(timeout):
+                raise CDPError(f"timed out after {timeout:.1f}s waiting for load event")
+        if action_js:
+            action_result = client.evaluate(
+                action_js, await_promise=True, return_by_value=True, timeout=timeout
+            )
+        if wait_for_operation and action_result is not False:
+            op_deadline = time.time() + (
+                float(wait_for_operation_timeout)
+                if wait_for_operation_timeout is not None
+                else min(float(timeout), 10.0)
+            )
+            found_operation = False
+            while time.time() < op_deadline:
+                if any(_entry_operation_name(item) == wait_for_operation for item in entries.values()):
+                    found_operation = True
+                    break
+                time.sleep(0.05)
+            if not found_operation:
+                raise CDPError(f"timed out waiting for operation {wait_for_operation!r}")
         if wait_ms > 0:
             time.sleep(wait_ms / 1000.0)
         idle_deadline = time.time() + 3.0
@@ -831,14 +1285,26 @@ def capture_page(
         har_path = out / "capture.har"
         har_path.write_text(json.dumps(har_doc, ensure_ascii=False, indent=2), encoding="utf-8")
         capture_path = out / "capture.json"
+        captured_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        session_summary = _session_tokens(entries)
+        web_socket_list = list(web_sockets.values())
+        event_source_list = list(event_sources.values())
+        for source_info in event_source_list:
+            if not source_info.get("url"):
+                entry = entries.get(str(source_info.get("requestId") or ""))
+                if isinstance(entry, dict):
+                    source_info["url"] = str(entry.get("url") or "")
         capture_doc = {
             "url": page_info.get("url") or url,
             "title": page_info.get("title") or "",
-            "capturedAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "capturedAt": captured_at,
             "requestCount": len(capture_requests),
             "totalDurationMs": round(total_duration_ms, 3),
             "backend": "cdp",
             "requests": capture_requests,
+            "webSockets": web_socket_list,
+            "eventSources": event_source_list,
+            "session": session_summary,
         }
         capture_path.write_text(json.dumps(capture_doc, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -874,6 +1340,15 @@ def capture_page(
             summary = dict(summary)
             summary["records_path"] = str(records_path)
             record_summaries[op_name] = summary
+        for op_name in expectations:
+            if op_name not in record_summaries:
+                record_summaries[op_name] = {
+                    "operation": op_name,
+                    "record_count": 0,
+                    "unique_count": 0,
+                    "ok": False,
+                    "missing": True,
+                }
 
         # Save script sources for offline source search.
         source_info: dict[str, Any] | None = None
@@ -910,7 +1385,100 @@ def capture_page(
             index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
             source_info = {"count": len(index), "dir": str(source_dir), "index": str(index_path)}
 
-        return {
+        storage_state_written: str | None = None
+        if storage_state_out is not None:
+            state = _capture_storage_state(client)
+            state_path = Path(storage_state_out)
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            storage_state_written = str(state_path)
+            raw_state_path = out / "storage-state.json"
+            raw_state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # Redacted copies + evidence manifest.
+        redacted_dir = out / "redacted"
+        redacted_dir.mkdir(exist_ok=True)
+        (redacted_dir / "capture.json").write_text(
+            json.dumps(_redact_capture_doc(capture_doc), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (redacted_dir / "capture.har").write_text(
+            json.dumps(_redact_har_doc(har_doc), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        if gql_summary.get("query_count", 0) > 0:
+            (redacted_dir / "schema.graphql").write_text(redact.redact_text(sdl), encoding="utf-8")
+        for op_name, summary in record_summaries.items():
+            records_path = summary.get("records_path")
+            if not isinstance(records_path, str):
+                continue
+            src_path = Path(records_path)
+            rows = [
+                json.loads(line)
+                for line in src_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", op_name).strip("-") or "operation"
+            with (redacted_dir / f"records-{slug}.jsonl").open("w", encoding="utf-8") as handle:
+                for row in rows:
+                    handle.write(json.dumps(redact.redact_obj(row), ensure_ascii=False) + "\n")
+        if storage_state_written:
+            state = json.loads((out / "storage-state.json").read_text(encoding="utf-8"))
+            (redacted_dir / "storage-state.json").write_text(
+                json.dumps(_redact_storage_state(state), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+        checks: list[dict[str, Any]] = []
+        actual_counts: dict[str, int] = {}
+        for op_name, expected_count in expectations.items():
+            summary = record_summaries.get(op_name) or {}
+            actual = int(summary.get("record_count") or 0)
+            actual_counts[op_name] = actual
+            ok = actual == expected_count and not summary.get("missing", False)
+            unique = summary.get("unique_count")
+            if ok and isinstance(unique, int) and unique != actual:
+                ok = False
+                detail = f"duplicate records: unique {unique} != count {actual}"
+            else:
+                detail = "" if ok else f"expected {expected_count}, got {actual}"
+            checks.append(
+                {
+                    "name": f"records:{op_name}",
+                    "ok": ok,
+                    "expected": expected_count,
+                    "actual": actual,
+                    "detail": detail,
+                }
+            )
+        if not checks:
+            checks.append({"name": "capture", "ok": True, "detail": f"{len(capture_requests)} requests"})
+        verification = {
+            "ok": all(check.get("ok") for check in checks),
+            "expected": expectations,
+            "actual": actual_counts,
+            "checks": checks,
+        }
+        manifest = _write_manifest(
+            out,
+            kind="capture",
+            url=page_info.get("url") or url,
+            title=page_info.get("title") or "",
+            captured_at=captured_at,
+            request_count=len(capture_requests),
+            duration_ms=(time.time() - started) * 1000.0,
+            operations=operation_names,
+            records=record_summaries,
+            expected=expectations,
+            session=session_summary,
+            web_sockets=web_socket_list,
+            event_sources=event_source_list,
+            sources=source_info,
+            verification=verification,
+            extra={
+                "storageState": storage_state_written,
+                "actionResult": action_result,
+                "appliedStorageState": {"cookies": applied_cookies, "origins": applied_origins},
+            },
+        )
+        result = {
             "url": page_info.get("url") or url,
             "title": page_info.get("title") or "",
             "out_dir": str(out),
@@ -923,7 +1491,19 @@ def capture_page(
             "sources": source_info,
             "exceptions": len(exceptions),
             "handler_errors": client.handler_errors[:10],
+            "session": session_summary,
+            "web_sockets": {"count": len(web_socket_list), "frame_count": sum(len(item.get("frames") or []) for item in web_socket_list)},
+            "event_sources": {"count": len(event_source_list), "event_count": sum(len(item.get("events") or []) for item in event_source_list)},
+            "ok": verification["ok"],
+            "verification": verification,
+            "manifest": str(out / "manifest.json"),
+            "redacted_dir": str(redacted_dir),
+            "storage_state_out": storage_state_written,
+            "action_result": action_result,
         }
+        if strict and not verification["ok"]:
+            raise CDPError(f"capture verification failed: {json.dumps(verification, ensure_ascii=False)}")
+        return result
     finally:
         if client is not None:
             try:
@@ -934,6 +1514,382 @@ def capture_page(
             browser.close()
         elif cdp_url is not None and created_target is not None:
             close_page(cdp_url, created_target.get("id"))
+
+
+# ---------------------------------------------------------------------------
+# Pagination sweep (pagination/filter happy path)
+# ---------------------------------------------------------------------------
+
+
+def _read_jsonl(path: Path) -> list[Any]:
+    rows: list[Any] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rows.append(json.loads(line))
+    return rows
+
+
+def _row_key(row: Any, id_field: str | None) -> str:
+    if id_field and isinstance(row, dict) and id_field in row:
+        return json.dumps(row[id_field], sort_keys=True, ensure_ascii=False)
+    return json.dumps(row, sort_keys=True, ensure_ascii=False)
+
+
+def sweep_capture(
+    url: str,
+    out_dir: str | Path,
+    *,
+    step_js: str,
+    operation: str | None = None,
+    id_field: str | None = None,
+    max_pages: int = 10,
+    expected_total: int | None = None,
+    cdp_url: str | None = None,
+    chrome_path: str | None = None,
+    headless: bool = True,
+    wait_ms: int = 500,
+    timeout: float = 30.0,
+    wait_for_operation: str | None = None,
+    wait_for_operation_timeout: float | None = None,
+    storage_state: str | Path | list[Any] | dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    stop_on_no_new: bool = True,
+) -> dict[str, Any]:
+    """Capture page 1, then repeat ``step_js`` and capture until done.
+
+    Rows are read from the per-page ``records-<operation>.jsonl`` files, deduped
+    by ``id_field`` (or whole-row JSON), and reconciled against
+    ``expected_total`` when supplied.  Every page keeps its own raw capture,
+    manifest, and redacted copy.
+    """
+    if max_pages < 1:
+        raise ValueError("max_pages must be >= 1")
+    if not step_js:
+        raise ValueError("step_js must not be empty")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    browser: ChromeProcess | None = None
+    page: dict[str, Any] | None = None
+    active_cdp = cdp_url
+    started = time.time()
+    try:
+        if cdp_url is None:
+            browser = launch_chrome(chrome_path=chrome_path, headless=headless)
+            active_cdp = browser.cdp_url
+        assert active_cdp is not None
+        page = create_page(active_cdp, "about:blank")
+        page_ws = page["webSocketDebuggerUrl"]
+        chosen_operation = operation
+        combined: list[Any] = []
+        seen_keys: set[str] = set()
+        detected_id_field = id_field
+        pages: list[dict[str, Any]] = []
+        duplicates = 0
+        stop_reason = "max_pages"
+        for index in range(max_pages):
+            page_dir = out / f"page-{index + 1:04d}"
+            if index == 0:
+                capture = capture_page(
+                    url,
+                    page_dir,
+                    cdp_url=page_ws,
+                    headless=headless,
+                    wait_ms=wait_ms,
+                    timeout=timeout,
+                    save_sources=False,
+                    storage_state=storage_state,
+                    extra_headers=extra_headers,
+                    wait_for_operation=wait_for_operation,
+                    wait_for_operation_timeout=wait_for_operation_timeout,
+                )
+            else:
+                capture = capture_page(
+                    url,
+                    page_dir,
+                    cdp_url=page_ws,
+                    headless=headless,
+                    wait_ms=wait_ms,
+                    timeout=timeout,
+                    save_sources=False,
+                    navigate=False,
+                    action_js=step_js,
+                    extra_headers=extra_headers,
+                    wait_for_operation=wait_for_operation,
+                    wait_for_operation_timeout=wait_for_operation_timeout,
+                )
+            if chosen_operation is None:
+                candidates = [
+                    name
+                    for name, summary in (capture.get("records") or {}).items()
+                    if isinstance(summary, dict) and summary.get("records_path")
+                ]
+                if candidates:
+                    chosen_operation = candidates[0]
+            summary = (capture.get("records") or {}).get(chosen_operation or "") if chosen_operation else None
+            rows: list[Any] = []
+            if isinstance(summary, dict) and isinstance(summary.get("records_path"), str):
+                rows = _read_jsonl(Path(summary["records_path"]))
+                if not detected_id_field and isinstance(summary.get("id_field"), str):
+                    detected_id_field = summary["id_field"]
+            new_rows = 0
+            for row in rows:
+                key = _row_key(row, detected_id_field)
+                if key in seen_keys:
+                    duplicates += 1
+                    continue
+                seen_keys.add(key)
+                combined.append(row)
+                new_rows += 1
+            action_result = capture.get("action_result")
+            pages.append(
+                {
+                    "index": index + 1,
+                    "dir": str(page_dir),
+                    "record_count": len(rows),
+                    "new_rows": new_rows,
+                    "duplicates": len(rows) - new_rows,
+                    "total_records_fields": (summary or {}).get("total_records_fields", []),
+                    "action_result": action_result,
+                    "manifest": capture.get("manifest"),
+                }
+            )
+            if action_result is False:
+                stop_reason = "action_returned_false"
+                break
+            if index > 0 and not rows and stop_on_no_new:
+                stop_reason = "empty_page"
+                break
+            if index > 0 and new_rows == 0 and stop_on_no_new:
+                stop_reason = "no_new_rows"
+                break
+            if expected_total is not None and len(combined) >= expected_total:
+                stop_reason = "expected_total_reached"
+                break
+            if index + 1 >= max_pages:
+                stop_reason = "max_pages"
+        if chosen_operation is None:
+            raise CDPError("no operation with a record array was captured")
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", chosen_operation).strip("-") or "operation"
+        combined_path = out / f"combined-{slug}.jsonl"
+        with combined_path.open("w", encoding="utf-8") as handle:
+            for row in combined:
+                handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        redacted_dir = out / "redacted"
+        redacted_dir.mkdir(exist_ok=True)
+        with (redacted_dir / f"combined-{slug}.jsonl").open("w", encoding="utf-8") as handle:
+            for row in combined:
+                handle.write(json.dumps(redact.redact_obj(row), ensure_ascii=False) + "\n")
+        checks: list[dict[str, Any]] = []
+        if expected_total is not None:
+            checks.append(
+                {
+                    "name": "expected_total",
+                    "ok": len(combined) == expected_total,
+                    "expected": expected_total,
+                    "actual": len(combined),
+                }
+            )
+        else:
+            checks.append({"name": "records_found", "ok": len(combined) > 0, "actual": len(combined)})
+        if detected_id_field:
+            unique_ids = len({_row_key(row, detected_id_field) for row in combined})
+            checks.append(
+                {
+                    "name": "unique_ids",
+                    "ok": unique_ids == len(combined),
+                    "unique": unique_ids,
+                    "actual": len(combined),
+                    "id_field": detected_id_field,
+                }
+            )
+        verification = {
+            "ok": all(check.get("ok") for check in checks),
+            "expected_total": expected_total,
+            "collected": len(combined),
+            "unique": len(seen_keys),
+            "pages": len(pages),
+            "checks": checks,
+        }
+        manifest = _write_manifest(
+            out,
+            kind="sweep",
+            url=url,
+            title="",
+            captured_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            request_count=sum(
+                json.loads(Path(item["manifest"]).read_text(encoding="utf-8")).get("requestCount", 0)
+                for item in pages
+                if item.get("manifest") and Path(item["manifest"]).is_file()
+            ),
+            duration_ms=(time.time() - started) * 1000.0,
+            operations=[chosen_operation],
+            records={chosen_operation: {"record_count": len(combined), "unique_count": len(seen_keys)}},
+            expected={chosen_operation: expected_total} if expected_total is not None else {},
+            session=None,
+            web_sockets=None,
+            event_sources=None,
+            sources=None,
+            verification=verification,
+            extra={
+                "operation": chosen_operation,
+                "id_field": detected_id_field,
+                "stop_reason": stop_reason,
+                "duplicates": duplicates,
+                "pages": pages,
+                "combined": str(combined_path),
+            },
+        )
+        return {
+            "url": redact.redact_url(url),
+            "out_dir": str(out),
+            "operation": chosen_operation,
+            "id_field": detected_id_field,
+            "page_count": len(pages),
+            "collected": len(combined),
+            "duplicates": duplicates,
+            "stop_reason": stop_reason,
+            "combined": str(combined_path),
+            "pages": pages,
+            "verification": verification,
+            "ok": verification["ok"],
+            "manifest": str(out / "manifest.json"),
+            "duration_ms": round((time.time() - started) * 1000.0, 1),
+        }
+    finally:
+        if page is not None and active_cdp:
+            close_page(active_cdp, page.get("id"))
+        if browser is not None:
+            browser.close()
+
+
+# ---------------------------------------------------------------------------
+# Resumable URL crawl (reverseloom disk-spooling/resume happy path)
+# ---------------------------------------------------------------------------
+
+
+def crawl_urls(
+    urls: list[str],
+    out_dir: str | Path,
+    *,
+    cdp_url: str | None = None,
+    chrome_path: str | None = None,
+    headless: bool = True,
+    wait_ms: int = 1000,
+    timeout: float = 30.0,
+    storage_state: str | Path | list[Any] | dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    save_sources: bool = False,
+    resume: bool = True,
+    wait_for_operation: str | None = None,
+) -> dict[str, Any]:
+    """Capture a list of URLs with a resumable ``crawl-state.json``."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    state_path = out / "crawl-state.json"
+    state: dict[str, Any] = {"schema": "cdp-toolkit-crawl/1", "urls": {}}
+    if resume and state_path.is_file():
+        try:
+            loaded = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("urls"), dict):
+                state = loaded
+        except (OSError, json.JSONDecodeError):
+            pass
+    unique_urls: list[str] = []
+    for item in urls:
+        if item and item not in unique_urls:
+            unique_urls.append(item)
+    browser: ChromeProcess | None = None
+    active_cdp = cdp_url
+    started = time.time()
+    completed: list[str] = []
+    skipped: list[str] = []
+    failed: list[dict[str, str]] = []
+    try:
+        if cdp_url is None:
+            browser = launch_chrome(chrome_path=chrome_path, headless=headless)
+            active_cdp = browser.cdp_url
+        assert active_cdp is not None
+        for index, url in enumerate(unique_urls):
+            existing = state["urls"].get(url)
+            if resume and isinstance(existing, dict) and existing.get("status") == "ok":
+                page_dir = existing.get("out_dir")
+                if isinstance(page_dir, str) and Path(page_dir).is_dir():
+                    skipped.append(url)
+                    continue
+            digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
+            page_dir = out / "pages" / f"{index:03d}-{digest}"
+            try:
+                capture = capture_page(
+                    url,
+                    page_dir,
+                    cdp_url=active_cdp,
+                    headless=headless,
+                    wait_ms=wait_ms,
+                    timeout=timeout,
+                    save_sources=save_sources,
+                    storage_state=storage_state,
+                    extra_headers=extra_headers,
+                    wait_for_operation=wait_for_operation,
+                )
+                state["urls"][url] = {
+                    "status": "ok",
+                    "out_dir": str(page_dir),
+                    "request_count": capture.get("request_count"),
+                    "records": {
+                        name: summary.get("record_count", 0)
+                        for name, summary in (capture.get("records") or {}).items()
+                        if isinstance(summary, dict)
+                    },
+                    "ok": capture.get("ok"),
+                    "manifest": capture.get("manifest"),
+                    "capturedAt": capture.get("manifest") and json.loads(Path(capture["manifest"]).read_text(encoding="utf-8")).get("capturedAt"),
+                }
+                completed.append(url)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                state["urls"][url] = {"status": "error", "out_dir": str(page_dir), "error": error}
+                failed.append({"url": url, "error": error})
+            state["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        checks = [{"name": "urls", "ok": not failed, "total": len(unique_urls), "failed": len(failed)}]
+        verification = {"ok": not failed, "checks": checks}
+        _write_manifest(
+            out,
+            kind="crawl",
+            url="",
+            title="",
+            captured_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            request_count=sum(
+                int(item.get("request_count") or 0)
+                for item in state["urls"].values()
+                if isinstance(item, dict)
+            ),
+            duration_ms=(time.time() - started) * 1000.0,
+            operations=[],
+            records={},
+            expected={},
+            session=None,
+            web_sockets=None,
+            event_sources=None,
+            sources=None,
+            verification=verification,
+            extra={"state": str(state_path), "urls": unique_urls},
+        )
+        return {
+            "out_dir": str(out),
+            "state_path": str(state_path),
+            "total": len(unique_urls),
+            "completed": completed,
+            "skipped": skipped,
+            "failed": failed,
+            "verification": verification,
+            "ok": verification["ok"],
+            "manifest": str(out / "manifest.json"),
+            "duration_ms": round((time.time() - started) * 1000.0, 1),
+        }
+    finally:
+        if browser is not None:
+            browser.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1642,6 +2598,27 @@ def export_client(
     }
 
 
+def verify_capture(capture_dir: str | Path) -> dict[str, Any]:
+    return capture_tools.verify_capture(capture_dir)
+
+
+def diff_captures(baseline_path: str | Path, current_path: str | Path) -> dict[str, Any]:
+    return capture_tools.diff_captures(baseline_path, current_path)
+
+
+def replay_conformance(
+    har_path: str | Path,
+    *,
+    site: str | None = None,
+    operation: str | None = None,
+    expect: dict[str, int] | list[str] | str | None = None,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    return capture_tools.replay_conformance(
+        har_path, site=site, operation=operation, expect=expect, timeout=timeout
+    )
+
+
 # ---------------------------------------------------------------------------
 # MCP stdio server
 # ---------------------------------------------------------------------------
@@ -1659,7 +2636,7 @@ def _mcp_tools() -> list[dict[str, Any]]:
     return [
         {
             "name": "capture_page",
-            "description": "Capture a page from document_start via CDP: HAR, response bodies, GraphQL SDL, records, and script sources.",
+            "description": "Capture a page from document_start via CDP: HAR, response bodies, GraphQL SDL, records, script sources, WebSocket/SSE frames, redacted copies, and an evidence manifest.",
             "inputSchema": schema(
                 {
                     "url": {"type": "string"},
@@ -1668,8 +2645,80 @@ def _mcp_tools() -> list[dict[str, Any]]:
                     "cdp_url": {"type": "string"},
                     "headless": {"type": "boolean", "default": True},
                     "save_sources": {"type": "boolean", "default": True},
+                    "storage_state": {"type": "string"},
+                    "save_storage_state": {"type": "string"},
+                    "extra_headers": {"type": "object"},
+                    "wait_for_operation": {"type": "string"},
+                    "wait_for_operation_timeout": {"type": "number"},
+                    "expected": {"type": "object"},
+                    "navigate": {"type": "boolean", "default": True},
+                    "action_js": {"type": "string"},
                 },
                 ["url", "out_dir"],
+            ),
+        },
+        {
+            "name": "sweep_capture",
+            "description": "Capture page 1, then repeat step_js and capture pages until done; dedupe by id_field and reconcile expected_total.",
+            "inputSchema": schema(
+                {
+                    "url": {"type": "string"},
+                    "out_dir": {"type": "string"},
+                    "step_js": {"type": "string"},
+                    "operation": {"type": "string"},
+                    "id_field": {"type": "string"},
+                    "max_pages": {"type": "integer", "default": 10},
+                    "expected_total": {"type": "integer"},
+                    "cdp_url": {"type": "string"},
+                    "headless": {"type": "boolean", "default": True},
+                    "wait_ms": {"type": "integer", "default": 500},
+                    "storage_state": {"type": "string"},
+                    "wait_for_operation": {"type": "string"},
+                },
+                ["url", "out_dir", "step_js"],
+            ),
+        },
+        {
+            "name": "crawl_urls",
+            "description": "Capture a list of URLs into a resumable crawl-state.json; skip completed URLs on rerun.",
+            "inputSchema": schema(
+                {
+                    "urls": {"type": "array", "items": {"type": "string"}},
+                    "out_dir": {"type": "string"},
+                    "cdp_url": {"type": "string"},
+                    "headless": {"type": "boolean", "default": True},
+                    "wait_ms": {"type": "integer", "default": 1000},
+                    "storage_state": {"type": "string"},
+                    "resume": {"type": "boolean", "default": True},
+                    "wait_for_operation": {"type": "string"},
+                },
+                ["urls", "out_dir"],
+            ),
+        },
+        {
+            "name": "verify_capture",
+            "description": "Verify a capture directory manifest (hashes/sizes) and count verification block.",
+            "inputSchema": schema({"capture_dir": {"type": "string"}}, ["capture_dir"]),
+        },
+        {
+            "name": "diff_captures",
+            "description": "Compare baseline and current captures for operation, field, schema, count, and endpoint regressions.",
+            "inputSchema": schema(
+                {"baseline_path": {"type": "string"}, "current_path": {"type": "string"}},
+                ["baseline_path", "current_path"],
+            ),
+        },
+        {
+            "name": "replay_conformance",
+            "description": "Replay captured JSON/GraphQL calls (including mutations) against a strict local replay server and compare responses.",
+            "inputSchema": schema(
+                {
+                    "har_path": {"type": "string"},
+                    "site": {"type": "string"},
+                    "operation": {"type": "string"},
+                    "expected": {"type": "object"},
+                },
+                ["har_path"],
             ),
         },
         {
@@ -1783,6 +2832,51 @@ def _mcp_call(name: str, args: dict[str, Any], default_cdp: str | None) -> Any:
             headless=bool(args.get("headless", True)),
             wait_ms=int(args.get("wait_ms", 1500)),
             save_sources=bool(args.get("save_sources", True)),
+            storage_state=args.get("storage_state"),
+            storage_state_out=args.get("save_storage_state"),
+            extra_headers=args.get("extra_headers"),
+            wait_for_operation=args.get("wait_for_operation"),
+            wait_for_operation_timeout=args.get("wait_for_operation_timeout"),
+            expected=args.get("expected"),
+            navigate=bool(args.get("navigate", True)),
+            action_js=args.get("action_js"),
+        )
+    if name == "sweep_capture":
+        return sweep_capture(
+            args["url"],
+            args["out_dir"],
+            step_js=args["step_js"],
+            operation=args.get("operation"),
+            id_field=args.get("id_field"),
+            max_pages=int(args.get("max_pages", 10)),
+            expected_total=args.get("expected_total"),
+            cdp_url=args.get("cdp_url"),
+            headless=bool(args.get("headless", True)),
+            wait_ms=int(args.get("wait_ms", 500)),
+            storage_state=args.get("storage_state"),
+            wait_for_operation=args.get("wait_for_operation"),
+        )
+    if name == "crawl_urls":
+        return crawl_urls(
+            args["urls"],
+            args["out_dir"],
+            cdp_url=args.get("cdp_url"),
+            headless=bool(args.get("headless", True)),
+            wait_ms=int(args.get("wait_ms", 1000)),
+            storage_state=args.get("storage_state"),
+            resume=bool(args.get("resume", True)),
+            wait_for_operation=args.get("wait_for_operation"),
+        )
+    if name == "verify_capture":
+        return verify_capture(args["capture_dir"])
+    if name == "diff_captures":
+        return diff_captures(args["baseline_path"], args["current_path"])
+    if name == "replay_conformance":
+        return replay_conformance(
+            args["har_path"],
+            site=args.get("site"),
+            operation=args.get("operation"),
+            expect=args.get("expected"),
         )
     if name == "list_pages":
         cdp_url = args.get("cdp_url") or default_cdp
@@ -1944,6 +3038,60 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-headless", action="store_true")
     p.add_argument("--reuse-page", action="store_true")
     p.add_argument("--target-url")
+    p.add_argument("--storage-state", "--cookie-json", dest="storage_state", help="Playwright storage-state JSON or cookie list to inject before navigation.")
+    p.add_argument("--save-storage-state", help="Write captured cookies/localStorage as Playwright storage state.")
+    p.add_argument("--header", action="append", default=[], help="Extra HTTP header K: V (repeatable).")
+    p.add_argument("--wait-for-operation", help="Wait until this GraphQL operationName is observed.")
+    p.add_argument("--wait-for-operation-timeout", type=float)
+    p.add_argument("--expect", action="append", default=[], help="Expected record count NAME=N (repeatable).")
+    p.add_argument("--strict", action="store_true", help="Exit 1 when expectations fail.")
+    p.add_argument("--action-js", help="Evaluate JS after attaching (for navigate=False captures).")
+    p.add_argument("--no-navigate", action="store_true", help="Attach to the current page instead of navigating.")
+
+    p = sub.add_parser("sweep", help="Capture paginated/filtered pages with step JS, dedupe, and total reconciliation.")
+    p.add_argument("url")
+    p.add_argument("out_dir")
+    p.add_argument("--step-js", required=True, help="JS expression executed before each page after the first.")
+    p.add_argument("--operation")
+    p.add_argument("--id-field")
+    p.add_argument("--max-pages", type=int, default=10)
+    p.add_argument("--expected-total", type=int)
+    p.add_argument("--cdp")
+    p.add_argument("--chrome")
+    p.add_argument("--wait-ms", type=int, default=500)
+    p.add_argument("--timeout", type=float, default=30.0)
+    p.add_argument("--wait-for-operation")
+    p.add_argument("--storage-state", "--cookie-json", dest="storage_state")
+    p.add_argument("--no-headless", action="store_true")
+    p.add_argument("--strict", action="store_true")
+
+    p = sub.add_parser("crawl", help="Capture multiple URLs with resumable crawl-state.json.")
+    p.add_argument("urls", nargs="*")
+    p.add_argument("--url-file", help="File with one URL per line.")
+    p.add_argument("out_dir")
+    p.add_argument("--cdp")
+    p.add_argument("--chrome")
+    p.add_argument("--wait-ms", type=int, default=1000)
+    p.add_argument("--timeout", type=float, default=30.0)
+    p.add_argument("--storage-state", "--cookie-json", dest="storage_state")
+    p.add_argument("--no-resume", action="store_true")
+    p.add_argument("--wait-for-operation")
+    p.add_argument("--no-headless", action="store_true")
+
+    p = sub.add_parser("verify", help="Verify a capture/sweep/crawl manifest and hashes.")
+    p.add_argument("capture_dir")
+
+    p = sub.add_parser("diff", help="Compare two captures for regressions.")
+    p.add_argument("baseline")
+    p.add_argument("current")
+    p.add_argument("--fail-on-change", action="store_true")
+
+    p = sub.add_parser("conformance", help="Replay captured JSON/GraphQL calls and compare responses.")
+    p.add_argument("har_path")
+    p.add_argument("--site")
+    p.add_argument("--operation")
+    p.add_argument("--expect", action="append", default=[])
+    p.add_argument("--strict", action="store_true", help="Exit 1 on any mismatch (also the default with --strict).")
 
     p = sub.add_parser("list-pages", help="List page targets at a CDP endpoint.")
     p.add_argument("--cdp", required=True)
@@ -1995,6 +3143,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "capture":
+            headers: dict[str, str] = {}
+            for item in args.header:
+                if ":" not in item:
+                    raise ValueError(f"--header must be K: V, got {item!r}")
+                key, value = item.split(":", 1)
+                headers[key.strip()] = value.strip()
             result = capture_page(
                 args.url,
                 args.out_dir,
@@ -2006,9 +3160,77 @@ def main(argv: list[str] | None = None) -> int:
                 save_sources=not args.no_sources,
                 reuse_page=args.reuse_page,
                 target_url=args.target_url,
+                storage_state=args.storage_state,
+                storage_state_out=args.save_storage_state,
+                extra_headers=headers or None,
+                wait_for_operation=args.wait_for_operation,
+                wait_for_operation_timeout=args.wait_for_operation_timeout,
+                expected=args.expect or None,
+                navigate=not args.no_navigate,
+                action_js=args.action_js,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
+            return 0 if (not args.strict or result.get("ok")) else 1
+        if args.command == "sweep":
+            result = sweep_capture(
+                args.url,
+                args.out_dir,
+                step_js=args.step_js,
+                operation=args.operation,
+                id_field=args.id_field,
+                max_pages=args.max_pages,
+                expected_total=args.expected_total,
+                cdp_url=args.cdp,
+                chrome_path=args.chrome,
+                headless=not args.no_headless,
+                wait_ms=args.wait_ms,
+                timeout=args.timeout,
+                wait_for_operation=args.wait_for_operation,
+                storage_state=args.storage_state,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if (not args.strict or result.get("ok")) else 1
+        if args.command == "crawl":
+            urls = list(args.urls)
+            if args.url_file:
+                urls.extend(
+                    line.strip()
+                    for line in Path(args.url_file).read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                )
+            if not urls:
+                raise ValueError("crawl needs URLs or --url-file")
+            result = crawl_urls(
+                urls,
+                args.out_dir,
+                cdp_url=args.cdp,
+                chrome_path=args.chrome,
+                headless=not args.no_headless,
+                wait_ms=args.wait_ms,
+                timeout=args.timeout,
+                storage_state=args.storage_state,
+                resume=not args.no_resume,
+                wait_for_operation=args.wait_for_operation,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
+        if args.command == "verify":
+            result = verify_capture(args.capture_dir)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
+        if args.command == "diff":
+            result = diff_captures(args.baseline, args.current)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if (not args.fail_on_change or not result.get("changed")) else 1
+        if args.command == "conformance":
+            result = replay_conformance(
+                args.har_path,
+                site=args.site,
+                operation=args.operation,
+                expect=args.expect or None,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
         if args.command == "list-pages":
             print(json.dumps(list_pages(args.cdp), ensure_ascii=False, indent=2))
             return 0

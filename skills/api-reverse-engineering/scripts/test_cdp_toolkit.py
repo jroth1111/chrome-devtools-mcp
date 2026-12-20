@@ -10,6 +10,8 @@ Negative cases prove each probe can fail.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -20,7 +22,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import cdp_toolkit
 import extract_network
@@ -60,6 +62,97 @@ fetch('/dml/graphql.json?ses=abc123&currencyCode=AUD', {
 });
 """
 
+AUTH_HTML = """<!doctype html>
+<html><head><title>Auth</title></head>
+<body>
+<script>
+  localStorage.setItem('saved', 'yes');
+  fetch('/api/whoami?token=' + encodeURIComponent(localStorage.getItem('token') || ''), {
+    headers: {'X-Page': '1'}
+  }).then(function (r) { return r.json(); }).then(function (d) {
+    window.__whoami = d;
+  });
+</script>
+</body></html>
+"""
+
+SESSION_HTML = """<!doctype html>
+<html><head><title>Session Rotate</title></head>
+<body>
+<script>
+  Promise.all([
+    fetch('/api/session?ses=tokenA').then(function (r) { return r.json(); }),
+    fetch('/api/session?ses=tokenB').then(function (r) { return r.json(); })
+  ]).then(function (d) { window.__sessions = d; });
+</script>
+</body></html>
+"""
+
+REALTIME_HTML = """<!doctype html>
+<html><head><title>Realtime</title></head>
+<body>
+<script>
+  window.__ws = new WebSocket('ws://' + location.host + '/ws');
+  window.__ws.onopen = function () { window.__ws.send('ping'); };
+  window.__ws.onmessage = function (e) { window.__wsMsg = e.data; };
+  window.__es = new EventSource('/events');
+  window.__es.onmessage = function (e) { window.__esMsg = e.data; };
+</script>
+</body></html>
+"""
+
+SWEEP_HTML = """<!doctype html>
+<html><head><title>Sweep</title></head>
+<body>
+<script>
+  window.__page = 0;
+  async function fetchPage(n) {
+    var r = await fetch('/dml/graphql.json', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        operationName: 'GetPage',
+        query: 'query GetPage($page: Int!) { page(page: $page) { items { id name } totalRecords } }',
+        variables: {page: n}
+      })
+    });
+    return r.json();
+  }
+  window.__readyPromise = fetchPage(1).then(function (d) {
+    window.__page = 1;
+    window.__sweep = d.data.page;
+  });
+  window.__next = async function () {
+    window.__page += 1;
+    var d = await fetchPage(window.__page);
+    window.__sweep = d.data.page;
+    return window.__page <= 3;
+  };
+</script>
+</body></html>
+"""
+
+SLOW_HTML = """<!doctype html>
+<html><head><title>Slow</title></head>
+<body>
+<script>
+  setTimeout(function () {
+    fetch('/dml/graphql.json', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        operationName: 'GetItems',
+        query: 'query GetItems { items { id name } }',
+        variables: {}
+      })
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      window.__slowItems = d.data.items;
+    });
+  }, 250);
+</script>
+</body></html>
+"""
+
 
 class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):  # keep test output clean
@@ -73,13 +166,68 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
         if path == "/index.html":
             self._send(200, INDEX_HTML.encode(), "text/html; charset=utf-8")
         elif path == "/app.js":
             self._send(200, APP_JS.encode(), "application/javascript; charset=utf-8")
+        elif path == "/auth.html":
+            self._send(200, AUTH_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/session-rotate.html":
+            self._send(200, SESSION_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/realtime.html":
+            self._send(200, REALTIME_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/sweep.html":
+            self._send(200, SWEEP_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/slow.html":
+            self._send(200, SLOW_HTML.encode(), "text/html; charset=utf-8")
         elif path == "/api/items":
             self._send(200, json.dumps({"items": [{"id": 1}]}).encode(), "application/json")
+        elif path == "/api/whoami":
+            query = parse_qs(parsed.query)
+            payload = {
+                "cookie": self.headers.get("Cookie", ""),
+                "header": self.headers.get("X-Demo", ""),
+                "page": self.headers.get("X-Page", ""),
+                "token": query.get("token", [""])[0],
+            }
+            self._send(200, json.dumps(payload).encode(), "application/json")
+        elif path == "/api/session":
+            query = parse_qs(parsed.query)
+            self._send(
+                200,
+                json.dumps({"token": query.get("ses", [""])[0]}).encode(),
+                "application/json",
+            )
+        elif path == "/ws" and self.headers.get("Upgrade", "").lower() == "websocket":
+            key = self.headers.get("Sec-WebSocket-Key")
+            if not key:
+                self._send(400, b"missing key", "text/plain")
+                return
+            accept = base64.b64encode(
+                hashlib.sha1(
+                    (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()
+                ).digest()
+            ).decode()
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.write(b"\x81\x04pong")
+            self.wfile.flush()
+            time.sleep(0.2)
+            self.close_connection = True
+        elif path == "/events":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(b"data: hello\n\n")
+            self.wfile.flush()
+            time.sleep(0.4)
+            self.close_connection = True
         elif path == "/next":
             self._send(200, b"next", "text/plain")
         else:
@@ -87,10 +235,33 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
-        self.rfile.read(length)
+        raw = self.rfile.read(length)
         path = urlsplit(self.path).path
         if path == "/dml/graphql.json":
-            payload = {"data": {"items": [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]}}
+            try:
+                request_payload = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                request_payload = {}
+            operation = request_payload.get("operationName")
+            if operation == "GetPage":
+                variables = request_payload.get("variables") or {}
+                page = int(variables.get("page") or 1)
+                pages = {
+                    1: [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}],
+                    2: [{"id": 2, "name": "b"}, {"id": 3, "name": "c"}],
+                    3: [{"id": 4, "name": "d"}, {"id": 5, "name": "e"}],
+                }
+                payload = {
+                    "data": {
+                        "page": {"items": pages.get(page, []), "totalRecords": 5}
+                    }
+                }
+            else:
+                payload = {
+                    "data": {
+                        "items": [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]
+                    }
+                }
             self._send(200, json.dumps(payload).encode(), "application/json")
         elif path == "/submit":
             self._send(200, json.dumps({"ok": True}).encode(), "application/json")
@@ -319,6 +490,302 @@ class CDPToolkitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cdp_toolkit.export_client(summary["har"], Path(td) / "bad", site="https://no-such.example")
 
+    def test_evidence_manifest_redaction_expectations_and_negative(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "capture"
+            summary = cdp_toolkit.capture_page(
+                self.base_url + "/index.html",
+                out,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=700,
+                timeout=20,
+                expected={"GetItems": 2},
+            )
+            self.assertTrue(summary["ok"], summary)
+            self.assertTrue(summary["verification"]["ok"], summary)
+            self.assertEqual(summary["verification"]["actual"], {"GetItems": 2})
+            self.assertTrue((out / "manifest.json").exists())
+            self.assertTrue((out / "redacted" / "capture.json").exists())
+            self.assertTrue((out / "redacted" / "capture.har").exists())
+            verified = cdp_toolkit.verify_capture(out)
+            self.assertTrue(verified["ok"], verified)
+            self.assertGreaterEqual(verified["checked_files"], 4, verified)
+
+            raw_capture = (out / "capture.json").read_text(encoding="utf-8")
+            self.assertIn("abc123", raw_capture)
+            redacted_capture = (out / "redacted" / "capture.json").read_text(encoding="utf-8")
+            self.assertNotIn("abc123", redacted_capture)
+            self.assertIn("currencyCode=AUD", redacted_capture)
+            redacted_har = (out / "redacted" / "capture.har").read_text(encoding="utf-8")
+            self.assertNotIn("abc123", redacted_har)
+            self.assertIn("currencyCode", redacted_har)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["verification"]["expected"], {"GetItems": 2})
+            self.assertEqual(manifest["records"]["GetItems"]["record_count"], 2)
+
+            # Tampering with a raw file must fail manifest verification.
+            records_path = Path(summary["records"]["GetItems"]["records_path"])
+            records_path.write_text(records_path.read_text(encoding="utf-8") + '{"id": 999}\n', encoding="utf-8")
+            tampered = cdp_toolkit.verify_capture(out)
+            self.assertFalse(tampered["ok"], tampered)
+            self.assertTrue(any("sha256 mismatch" in item for item in tampered["failures"]), tampered)
+
+            # Count mismatch is a failed check, not a warning; strict raises.
+            mismatch_dir = Path(td) / "mismatch"
+            mismatch = cdp_toolkit.capture_page(
+                self.base_url + "/index.html",
+                mismatch_dir,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=500,
+                timeout=20,
+                expected="GetItems=3",
+            )
+            self.assertFalse(mismatch["ok"], mismatch)
+            self.assertFalse(mismatch["verification"]["checks"][0]["ok"])
+            self.assertEqual(mismatch["verification"]["checks"][0]["actual"], 2)
+            self.assertFalse(cdp_toolkit.verify_capture(mismatch_dir)["ok"])
+            with self.assertRaises(cdp_toolkit.CDPError):
+                cdp_toolkit.capture_page(
+                    self.base_url + "/index.html",
+                    Path(td) / "strict-mismatch",
+                    cdp_url=self.chrome.cdp_url,
+                    wait_ms=300,
+                    timeout=20,
+                    expected="GetItems=3",
+                    strict=True,
+                )
+
+    def test_wait_for_operation_and_negative(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            summary = cdp_toolkit.capture_page(
+                self.base_url + "/slow.html",
+                Path(td) / "slow",
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=300,
+                timeout=20,
+                wait_for_operation="GetItems",
+                wait_for_operation_timeout=3,
+            )
+            self.assertTrue(summary["ok"], summary)
+            self.assertEqual(summary["records"]["GetItems"]["record_count"], 2, summary)
+            with self.assertRaises(cdp_toolkit.CDPError):
+                cdp_toolkit.capture_page(
+                    self.base_url + "/index.html",
+                    Path(td) / "missing-op",
+                    cdp_url=self.chrome.cdp_url,
+                    wait_ms=100,
+                    timeout=20,
+                    wait_for_operation="NoSuchOperation",
+                    wait_for_operation_timeout=0.4,
+                )
+
+    def test_storage_state_extra_headers_and_session_rotation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "cookies": [
+                            {
+                                "name": "auth_cookie",
+                                "value": "cookie-secret",
+                                "url": self.base_url + "/",
+                            }
+                        ],
+                        "origins": [
+                            {
+                                "origin": self.base_url,
+                                "localStorage": [{"name": "token", "value": "local-secret"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out = Path(td) / "auth"
+            saved_state = Path(td) / "saved-state.json"
+            summary = cdp_toolkit.capture_page(
+                self.base_url + "/auth.html",
+                out,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=600,
+                timeout=20,
+                storage_state=state_path,
+                storage_state_out=saved_state,
+                extra_headers={"X-Demo": "injected"},
+            )
+            self.assertTrue(summary["ok"], summary)
+            self.assertEqual(summary["storage_state_out"], str(saved_state))
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["appliedStorageState"], {"cookies": 1, "origins": 1})
+            captures = extract_network.load_captures(summary["capture_json"])
+            who = next(c for c in captures if urlsplit(c.url).path == "/api/whoami")
+            data = who.response_json
+            self.assertIn("auth_cookie=cookie-secret", data["cookie"])
+            self.assertEqual(data["header"], "injected")
+            self.assertEqual(data["page"], "1")
+            self.assertEqual(data["token"], "local-secret")
+
+            saved = json.loads(saved_state.read_text(encoding="utf-8"))
+            cookie = next(item for item in saved["cookies"] if item["name"] == "auth_cookie")
+            self.assertEqual(cookie["value"], "cookie-secret")
+            origin = next(item for item in saved["origins"] if item["origin"] == self.base_url)
+            local = {item["name"]: item["value"] for item in origin["localStorage"]}
+            self.assertEqual(local.get("token"), "local-secret")
+            self.assertEqual(local.get("saved"), "yes")
+
+            redacted = (out / "redacted" / "capture.json").read_text(encoding="utf-8")
+            self.assertNotIn("cookie-secret", redacted)
+            self.assertNotIn("local-secret", redacted)
+            redacted_state = (out / "redacted" / "storage-state.json").read_text(encoding="utf-8")
+            self.assertNotIn("cookie-secret", redacted_state)
+            self.assertNotIn("local-secret", redacted_state)
+
+            with self.assertRaises(ValueError):
+                cdp_toolkit.capture_page(
+                    self.base_url + "/auth.html",
+                    Path(td) / "bad-state",
+                    cdp_url=self.chrome.cdp_url,
+                    wait_ms=50,
+                    storage_state={"bad": "state"},
+                )
+
+        with tempfile.TemporaryDirectory() as td:
+            summary = cdp_toolkit.capture_page(
+                self.base_url + "/session-rotate.html",
+                Path(td) / "rotate",
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=600,
+                timeout=20,
+            )
+            self.assertTrue(summary["ok"], summary)
+            self.assertEqual(summary["session"]["distinct_tokens"], 2, summary["session"])
+            self.assertTrue(summary["session"]["rotated"], summary["session"])
+            self.assertIn("ses", summary["session"]["cookie_names"])
+
+    def test_websocket_and_sse_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "realtime"
+            summary = cdp_toolkit.capture_page(
+                self.base_url + "/realtime.html",
+                out,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=900,
+                timeout=20,
+            )
+            self.assertTrue(summary["ok"], summary)
+            self.assertGreaterEqual(summary["web_sockets"]["count"], 1, summary)
+            self.assertGreaterEqual(summary["web_sockets"]["frame_count"], 1, summary)
+            self.assertGreaterEqual(summary["event_sources"]["count"], 1, summary)
+            self.assertGreaterEqual(summary["event_sources"]["event_count"], 1, summary)
+            capture_doc = json.loads((out / "capture.json").read_text(encoding="utf-8"))
+            ws_frames = [
+                frame
+                for socket in capture_doc["webSockets"]
+                for frame in socket.get("frames") or []
+            ]
+            self.assertTrue(any(frame.get("payloadData") == "pong" for frame in ws_frames), ws_frames)
+            sse_events = [
+                event
+                for source in capture_doc["eventSources"]
+                for event in source.get("events") or []
+            ]
+            self.assertTrue(any(event.get("data") == "hello" for event in sse_events), sse_events)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(manifest["webSockets"]["frameCount"], 1)
+            self.assertGreaterEqual(manifest["eventSources"]["eventCount"], 1)
+
+    def test_sweep_pagination_dedupe_and_negative(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "sweep"
+            result = cdp_toolkit.sweep_capture(
+                self.base_url + "/sweep.html",
+                out,
+                step_js="window.__next()",
+                operation="GetPage",
+                id_field="id",
+                max_pages=6,
+                expected_total=5,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=350,
+                timeout=20,
+                wait_for_operation="GetPage",
+                wait_for_operation_timeout=3,
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["collected"], 5, result)
+            self.assertEqual(result["duplicates"], 1, result)
+            self.assertEqual(result["page_count"], 3, result)
+            self.assertEqual(result["stop_reason"], "expected_total_reached", result)
+            combined = Path(result["combined"]).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(combined), 5)
+            self.assertTrue((out / "redacted" / "combined-GetPage.jsonl").exists())
+            self.assertTrue(cdp_toolkit.verify_capture(out)["ok"])
+
+            negative = cdp_toolkit.sweep_capture(
+                self.base_url + "/sweep.html",
+                Path(td) / "sweep-short",
+                step_js="window.__next()",
+                operation="GetPage",
+                id_field="id",
+                max_pages=1,
+                expected_total=5,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=200,
+                timeout=20,
+                wait_for_operation="GetPage",
+                wait_for_operation_timeout=3,
+            )
+            self.assertFalse(negative["ok"], negative)
+            self.assertEqual(negative["collected"], 2, negative)
+            self.assertEqual(negative["stop_reason"], "max_pages", negative)
+            self.assertFalse(negative["verification"]["checks"][0]["ok"])
+
+    def test_crawl_resume_and_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "crawl"
+            urls = [self.base_url + "/index.html", self.base_url + "/api/items"]
+            first = cdp_toolkit.crawl_urls(
+                urls,
+                out,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=400,
+                timeout=20,
+            )
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["completed"], urls, first)
+            self.assertEqual(first["failed"], [], first)
+            state = json.loads((out / "crawl-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["urls"][urls[0]]["status"], "ok")
+            self.assertEqual(state["urls"][urls[1]]["status"], "ok")
+            self.assertTrue(cdp_toolkit.verify_capture(out)["ok"])
+
+            second = cdp_toolkit.crawl_urls(
+                urls,
+                out,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=200,
+                timeout=20,
+            )
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(second["skipped"], urls, second)
+            self.assertEqual(second["completed"], [], second)
+
+            fail_out = Path(td) / "crawl-fail"
+            unreachable = "http://127.0.0.1:1/unreachable"
+            failed = cdp_toolkit.crawl_urls(
+                [urls[0], unreachable],
+                fail_out,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=100,
+                timeout=2,
+            )
+            self.assertFalse(failed["ok"], failed)
+            self.assertEqual(len(failed["failed"]), 1, failed)
+            fail_state = json.loads((fail_out / "crawl-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(fail_state["urls"][unreachable]["status"], "error")
+            self.assertIn("error", fail_state["urls"][unreachable])
+
     def test_mcp_server(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             capture_dir = str(Path(td) / "mcp-capture")
@@ -366,7 +833,73 @@ class CDPToolkitTests(unittest.TestCase):
                         },
                     },
                 },
-                {"jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "sweep_capture",
+                        "arguments": {
+                            "url": self.base_url + "/sweep.html",
+                            "out_dir": str(Path(td) / "mcp-sweep"),
+                            "step_js": "window.__next()",
+                            "operation": "GetPage",
+                            "id_field": "id",
+                            "max_pages": 2,
+                            "expected_total": 3,
+                            "cdp_url": self.chrome.cdp_url,
+                            "wait_ms": 250,
+                            "wait_for_operation": "GetPage",
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "crawl_urls",
+                        "arguments": {
+                            "urls": [self.base_url + "/index.html"],
+                            "out_dir": str(Path(td) / "mcp-crawl"),
+                            "cdp_url": self.chrome.cdp_url,
+                            "wait_ms": 300,
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "verify_capture",
+                        "arguments": {"capture_dir": capture_dir},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "diff_captures",
+                        "arguments": {
+                            "baseline_path": str(Path(capture_dir) / "capture.json"),
+                            "current_path": str(Path(capture_dir) / "capture.json"),
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "replay_conformance",
+                        "arguments": {
+                            "har_path": str(Path(capture_dir) / "capture.har")
+                        },
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 12, "method": "shutdown", "params": {}},
                 {"jsonrpc": "2.0", "method": "exit"},
             ]
             payload = "\n".join(json.dumps(item) for item in requests) + "\n"
@@ -382,7 +915,21 @@ class CDPToolkitTests(unittest.TestCase):
             by_id = {reply["id"]: reply for reply in replies if "id" in reply}
             self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "api-reverse-engineering-toolkit")
             tool_names = {tool["name"] for tool in by_id[2]["result"]["tools"]}
-            self.assertTrue({"capture_page", "search_sources", "run_hook", "export_client", "graphql_sdl"} <= tool_names)
+            self.assertTrue(
+                {
+                    "capture_page",
+                    "sweep_capture",
+                    "crawl_urls",
+                    "verify_capture",
+                    "diff_captures",
+                    "replay_conformance",
+                    "search_sources",
+                    "run_hook",
+                    "export_client",
+                    "graphql_sdl",
+                }
+                <= tool_names
+            )
             pages_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
             self.assertTrue(any((p.get("url") or "").startswith(self.base_url) for p in pages_payload))
             search_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
@@ -394,6 +941,23 @@ class CDPToolkitTests(unittest.TestCase):
             self.assertTrue(Path(capture_payload["har"]).exists())
             self.assertEqual(capture_payload["records"]["GetItems"]["record_count"], 2)
             self.assertFalse(by_id[6]["result"]["isError"])
+
+            sweep_payload = json.loads(by_id[7]["result"]["content"][0]["text"])
+            self.assertTrue(sweep_payload["ok"], sweep_payload)
+            self.assertEqual(sweep_payload["collected"], 3, sweep_payload)
+            self.assertFalse(by_id[7]["result"]["isError"])
+            crawl_payload = json.loads(by_id[8]["result"]["content"][0]["text"])
+            self.assertTrue(crawl_payload["ok"], crawl_payload)
+            self.assertEqual(crawl_payload["completed"], [self.base_url + "/index.html"])
+            verify_payload = json.loads(by_id[9]["result"]["content"][0]["text"])
+            self.assertTrue(verify_payload["ok"], verify_payload)
+            diff_payload = json.loads(by_id[10]["result"]["content"][0]["text"])
+            self.assertFalse(diff_payload["changed"], diff_payload)
+            self.assertFalse(diff_payload["breaking"], diff_payload)
+            conformance_payload = json.loads(by_id[11]["result"]["content"][0]["text"])
+            self.assertTrue(conformance_payload["ok"], conformance_payload)
+            self.assertGreaterEqual(conformance_payload["checked"], 1, conformance_payload)
+            self.assertFalse(by_id[11]["result"]["isError"])
 
 
 if __name__ == "__main__":

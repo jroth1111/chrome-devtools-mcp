@@ -46,10 +46,22 @@ use the stdlib-only CLI or its MCP stdio server. It implements CDP capture
 from `document_start`, HAR + mcp-chrome-compatible bodies, deterministic
 GraphQL SDL + record extraction, live source search/window, page snapshot,
 invisible function-call breakpoint hooks (args + return), generated Python
-client, and boundary-aware redaction:
+client, boundary-aware redaction, Playwright storage-state auth handoff with
+session-rotation detection, WebSocket/SSE capture, evidence manifests with
+redacted copies and count expectations, paginated sweep/dedupe/reconciliation,
+resumable URL crawl, capture diffing, and strict replay conformance (including
+mutations):
 
 ```bash
-python3 scripts/cdp_toolkit.py capture <url> /tmp/capture --cdp http://127.0.0.1:9222
+python3 scripts/cdp_toolkit.py capture <url> /tmp/capture --cdp http://127.0.0.1:9222 \
+  --storage-state /tmp/state.json --save-storage-state /tmp/state.out.json \
+  --wait-for-operation searchReservations --expect searchReservations=16 --strict
+python3 scripts/cdp_toolkit.py sweep <url> /tmp/sweep --cdp http://127.0.0.1:9222 \
+  --step-js "window.__next()" --operation GetPage --id-field id --expected-total 5
+python3 scripts/cdp_toolkit.py crawl <url1> <url2> /tmp/crawl --cdp http://127.0.0.1:9222
+python3 scripts/cdp_toolkit.py verify /tmp/capture
+python3 scripts/cdp_toolkit.py diff /tmp/baseline/capture.json /tmp/current/capture.json --fail-on-change
+python3 scripts/cdp_toolkit.py conformance /tmp/capture/capture.har --strict
 python3 scripts/cdp_toolkit.py search-sources --cdp http://127.0.0.1:9222 <query>
 python3 scripts/cdp_toolkit.py snapshot --cdp http://127.0.0.1:9222
 python3 scripts/cdp_toolkit.py hook --cdp http://127.0.0.1:9222 --capture-return --trigger "window.__fn(1)" "window.__fn"
@@ -58,7 +70,8 @@ python3 scripts/cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
 ```
 
 Full command, MCP tool, output-schema, and limitation details:
-`references/cdp-toolkit.md`. End-to-end tests: `scripts/test_cdp_toolkit.py`.
+`references/cdp-toolkit.md`. End-to-end tests: `scripts/test_cdp_toolkit.py`
+(13 tests) and `scripts/test_toolkit.py` (6 tests).
 
 ## Method rules worth stealing
 
@@ -86,6 +99,13 @@ Full command, MCP tool, output-schema, and limitation details:
   >500 rows -> write to disk; return only progress, counts, <=20-record sample,
   and paths. Prefer ready file > internal JSON/XHR (reuse session cookies) >
   embedded page state > rendered DOM.
+- **Make capture evidence-grade.** Write raw + redacted files with a SHA-256
+  manifest; assert expected counts and fail closed on mismatch (`verify`).
+- **Reconcile pagination, don't eyeball it.** Dedupe rows by stable id, compare
+  against `totalRecords`/expected total, and stop on empty/no-new pages.
+- **Resume long crawls.** Persist per-URL state; skip completed pages and retry
+  failures on rerun. Detect session-token rotation and keep storage state out
+  of shared output unless redacted.
 
 ## Executable helpers (`scripts/`)
 
@@ -98,7 +118,8 @@ examples: `scripts/README.md`.
 | `extract_network.py` | Extract records from HAR, ghostwire JSON, mcp-chrome JSON, api-reverse-engineer JSONL, or raw body; reports `array_path`, counts, unique count, `totalRecords`; `--expect` fails on mismatch. |
 | `har_replay.py` | Replay a HAR on localhost with origin rewriting and GraphQL `operationName` routing; makes tools comparable after auth expires. |
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured queries + responses; no LLM key. |
-| `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export, redaction; CLI + MCP server. |
+| `capture_tools.py` | Manifest hashing/verification, capture diffing, and strict replay conformance (JSON/GraphQL, including mutations); used by `cdp_toolkit.py`. |
+| `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export, redaction, storage-state auth, WebSocket/SSE, sweep, resumable crawl, verify/diff/conformance; CLI + MCP server (14 tools). |
 | `test_cdp_toolkit.py` | End-to-end headless-Chrome tests for `cdp_toolkit.py`, including negative cases. |
 
 Quick BDC baseline:

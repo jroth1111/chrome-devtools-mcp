@@ -17,7 +17,7 @@ on Booking.com. Upstream source skills/control docs are vendored in
 
 | Tool | Happy path in one line | End state | Evidence |
 |---|---|---|---|
-| **cdp_toolkit.py** (unified) | `capture <url> <out_dir>` (or `--cdp`) -> read `capture.har` / `capture.json` / `schema.graphql` / `records-*.jsonl` / `sources/`; live: `search-sources`, `get-source-window`, `snapshot`, `hook`; export: `export-client`; MCP: `mcp` | HAR + bodies + SDL + records + sources + generated client | 7/7 end-to-end tests; BDC baseline 43 queries -> 9,816 B SDL, 16/30/12 rows, 10 endpoints |
+| **cdp_toolkit.py** (unified) | `capture` (auth state + expectations) -> `verify` -> read artifacts; live: `search-sources`, `get-source-window`, `snapshot`, `hook`; scale: `sweep`, `crawl`; export: `export-client`; change control: `diff`, `conformance`; MCP: `mcp` | HAR + bodies + SDL + records + sources + manifest/redacted + optional storage state; client | 13/13 end-to-end + 6/6 helper tests; BDC baseline 43 queries -> 9,816 B SDL, 16/30/12 rows, 10 endpoints |
 | **chrome-devtools-mcp** | normal-mode MCP -> `navigate_page` -> `wait_for` -> `list_network_requests` -> `get_network_request(responseFilePath)` -> parse | exact response body + normalized rows | 16 reservations / 9 properties from 11,938 B; 30 payoutDetails; 12 payout months; 3 pages in 26.50 s |
 | **rever-browser** | sign in once -> `revb run script.mjs` -> `browser_navigate` -> `list_requests` -> `get_request` -> optional `export_har` / `export_client` | body + HAR + Python clients | 16 / 30 / 12 records; HAR 287,579 B; 3 clients; 19.09 s and 33.45 s incl. fixed sleeps |
 | **api-reverse-engineer** | load MV3 extension -> GraphQL preset -> Start -> browse -> Stop -> Download JSONL -> parse `response.body` | compact GraphQL JSONL | 51 rows / 322,658 B; 25 operations; `searchReservations` x2; all 200 |
@@ -41,23 +41,59 @@ For a signed-in page, start Chrome with `--remote-debugging-port=9222` and
 reuse that profile, or let `capture` launch headless Chrome.
 
 1. `python3 scripts/cdp_toolkit.py capture <url> <out_dir> [--cdp http://127.0.0.1:9222]`
-2. Read `capture.har`, `capture.json` (mcp-chrome-compatible, loadable by
-   `extract_network.py`), `schema.graphql`, `records-<operation>.jsonl`, and
-   `sources/index.json` plus script sources.
+   — add `--storage-state state.json` to hand off Playwright cookies/localStorage,
+   `--save-storage-state out.json` to save the session, `--header K:V` for extra
+   headers, `--wait-for-operation <Op>` to wait for a delayed call, and
+   `--expect <Op>=<N> --strict` to gate on record counts. Capture also records
+   WebSocket frames, SSE events, and session-token rotation.
+2. Verify evidence and read artifacts: `verify <out_dir>` checks
+   `manifest.json` SHA-256 hashes for raw + `redacted/` files and the
+   verification block; then read `capture.har`, `capture.json`
+   (mcp-chrome-compatible, loadable by `extract_network.py`),
+   `schema.graphql`, `records-<operation>.jsonl`, and `sources/index.json` plus
+   script sources. Redaction preserves `currencyCode` and removes `ses`/cookies.
 3. For live reverse engineering: `search-sources`, `get-source-window`,
    `snapshot`, and `hook` (with `--trigger` and `--capture-return`).
-4. Generate a client from a HAR: `export-client <har> <out_dir> --site <origin>`.
-5. Run the MCP stdio server: `python3 scripts/cdp_toolkit.py mcp --cdp <url>`.
+4. For paginated/filtered views: `sweep <url> <out_dir> --step-js <js>
+   --operation <Op> --id-field <id> --expected-total <N> --strict` — captures
+   each page, dedupes rows, reconciles the total, and stops on
+   `expected_total_reached`/`no_new_rows`/`max_pages`.
+5. For multiple URLs: `crawl <urls...> <out_dir>` — writes `crawl-state.json`;
+   reruns skip completed URLs and retry failures.
+6. Generate a client from a HAR: `export-client <har> <out_dir> --site <origin>`.
+7. Regression/mock gates: `diff <baseline> <current> [--fail-on-change]` compares
+   operations, endpoints, fields, schema, and counts; `conformance <har>
+   [--operation <Op>] [--expect <Op>=<N>] --strict` replays captured JSON/GraphQL
+   calls (including mutation POSTs) and compares response status/bodies.
+8. Run the MCP stdio server: `python3 scripts/cdp_toolkit.py mcp --cdp <url>`
+   (14 tools, including `sweep_capture`, `crawl_urls`, `verify_capture`,
+   `diff_captures`, `replay_conformance`).
 
 **End state:** HAR + exact bodies + deterministic GraphQL SDL + normalized
-records + script sources + generated client; redaction preserves
-`currencyCode` and removes `ses`.
+records + script sources + manifest/redacted evidence + optional storage state
++ generated client; redaction preserves `currencyCode` and removes `ses`/cookie
+values.
 
-**Verified:** `python3 scripts/test_cdp_toolkit.py -v` -> 7/7 tests; BDC
-baseline HARs -> 43 GraphQL queries / 9,816-byte SDL, `searchReservations`
-16, `paymentOverviewPropertyDetailsPayoutQuery` 30,
+**Verified:** `python3 scripts/test_cdp_toolkit.py -v` -> 13/13 tests (17.2 s);
+`python3 scripts/test_toolkit.py -v` -> 6/6 tests (3.46 s); CLI smoke ->
+capture/verify/conformance/diff/sweep/crawl all pass, negative diff exits 2;
+BDC baseline HARs -> 43 GraphQL queries / 9,816-byte SDL,
+`searchReservations` 16, `paymentOverviewPropertyDetailsPayoutQuery` 30,
 `PayoutHistoryByDateRange` 12, bookings HAR -> 10 endpoints with `ses`
 redacted.
+
+**Happy-path gaps closed in this toolkit:**
+
+| Traced gap | Closure | Test/evidence |
+|---|---|---|
+| Auth/session handoff; repeated BDC token rotation | Playwright storage-state inject/save, extra headers, session-token scan (`distinct_tokens`, `rotated`) | `test_storage_state_extra_headers_and_session_rotation` |
+| No expectation/evidence integrity gate | `--expect`, `--strict`, `manifest.json` SHA-256 + `redacted/`, `verify_capture` | `test_evidence_manifest_redaction_expectations_and_negative` |
+| No wait for delayed operation | `--wait-for-operation` / `wait_for_operation` with timeout | `test_wait_for_operation_and_negative` |
+| Only XHR bodies; no push channels | CDP WebSocket frames + SSE events in `capture.json`/manifest | `test_websocket_and_sse_capture` |
+| Single-page captures only | `sweep` with `step_js`, dedupe by id, `expected_total` reconciliation | `test_sweep_pagination_dedupe_and_negative` |
+| No resumable multi-page crawl | `crawl` + `crawl-state.json`, skip completed, retry failed | `test_crawl_resume_and_failure` |
+| No regression/mock conformance check | `diff_captures` + strict `replay_conformance` (JSON/GraphQL incl. mutations) | `test_manifest_verify_diff_and_conformance`, CLI smoke |
+| MCP parity | 14 MCP tools including capture/sweep/crawl/verify/diff/conformance | `test_mcp_server` |
 
 ## 1. chrome-devtools-mcp (default)
 

@@ -5,7 +5,9 @@ mechanisms that made the dogfooded tools effective. It replaces the need to
 install eight separate reverse-engineering tools for the common path: capture
 from `document_start`, export HAR + exact bodies, infer GraphQL SDL, extract
 records, search live sources, inspect page state, hook functions with
-breakpoints, generate a client, and redact credentials.
+breakpoints, generate a client, redact credentials, hand off auth state,
+capture WebSocket/SSE traffic, sweep paginated results, crawl with resume,
+verify evidence manifests, diff captures, and replay-conform captured calls.
 
 Only Chrome/Chromium is required at runtime. No npm packages, extension, API
 key, or third-party Python package.
@@ -22,7 +24,13 @@ key, or third-party Python package.
 | Deterministic GraphQL SDL inference | spectral's deterministic analyzer | `graphql_sdl.py`, wired into `capture` |
 | Generated Python client + HAR replay | rever-browser | `export_client()` writes `api.json`, `client.py`, `secrets.template.json` |
 | Boundary-aware redaction (fixes substring-`code` bug and URL `ses` leak) | api-reverse-engineer | `redact.py`; exported URLs, headers, query and body are redacted; `currencyCode` survives |
-| MCP stdio server | chrome-devtools-mcp, mcp-chrome | `cdp_toolkit.py mcp [--cdp URL]` exposes 9 tools |
+| Playwright storage-state auth handoff + session-rotation detection | dogfood auth churn; Playwright convention | `capture_page(storage_state=..., storage_state_out=...)`; inject cookies + localStorage before navigation, save state, report `distinct_tokens` / `rotated` |
+| WebSocket + SSE capture | CDP `Network.webSocket*` / `Network.eventSourceMessageReceived` | `capture.json` `webSockets` / `eventSources`; manifest counts |
+| Evidence manifest + redacted copies + count expectations | api-reverse-engineer redaction + spectral verification | `manifest.json` (SHA-256/size for raw + redacted files, verification checks), `redacted/`, `--expect NAME=N --strict`, `verify_capture()` |
+| Paginated sweep, dedupe, total reconciliation | Wirebrowser pagination + reverseloom row discipline | `sweep_capture()`: per-page captures, `step_js`, dedupe by `id_field`, `expected_total` check |
+| Resumable URL crawl with disk state | reverseloom `web-crawl` | `crawl_urls()`: `crawl-state.json`, skip completed URLs, retry failures |
+| Capture regression diff + strict replay conformance | breakinggood capture/mock + HAR replay/spectral verification | `diff_captures()` (operations, endpoints, fields, schema, counts); `replay_conformance()` (JSON/GraphQL including mutations) |
+| MCP stdio server | chrome-devtools-mcp, mcp-chrome | `cdp_toolkit.py mcp [--cdp URL]` exposes 14 tools |
 
 ## CLI quick start
 
@@ -36,8 +44,29 @@ python3 cdp_toolkit.py capture https://admin.booking.com/... /tmp/bdc-capture
 python3 cdp_toolkit.py capture https://admin.booking.com/... /tmp/bdc-capture \
   --cdp http://127.0.0.1:9222
 
+# Auth handoff + expected count gate
+python3 cdp_toolkit.py capture https://admin.booking.com/... /tmp/bdc-capture \
+  --cdp http://127.0.0.1:9222 \
+  --storage-state /tmp/state.json --save-storage-state /tmp/state.out.json \
+  --wait-for-operation searchReservations --expect searchReservations=16 --strict
+
 # Capture artifacts: capture.har, capture.json, schema.graphql,
-# records-<operation>.jsonl, sources/index.json + scripts
+# records-<operation>.jsonl, sources/index.json + scripts, manifest.json,
+# redacted/ copies; optional storage-state.json
+
+# Paginated sweep with dedupe + total reconciliation
+python3 cdp_toolkit.py sweep https://admin.booking.com/... /tmp/bdc-sweep \
+  --cdp http://127.0.0.1:9222 --step-js "window.__next()" \
+  --operation searchReservations --id-field id --expected-total 16 --strict
+
+# Resumable multi-URL crawl (rerun skips completed URLs)
+python3 cdp_toolkit.py crawl https://admin.booking.com/.../bookings \
+  https://admin.booking.com/.../payments /tmp/bdc-crawl --cdp http://127.0.0.1:9222
+
+# Verify manifest hashes/checks, diff captures, replay-conform API calls
+python3 cdp_toolkit.py verify /tmp/bdc-capture
+python3 cdp_toolkit.py diff /tmp/baseline/capture.json /tmp/current/capture.json --fail-on-change
+python3 cdp_toolkit.py conformance /tmp/bdc-capture/capture.har --strict
 
 # Search live page scripts and show a numbered source window
 python3 cdp_toolkit.py search-sources --cdp http://127.0.0.1:9222 \
@@ -79,6 +108,20 @@ summary = cdp_toolkit.capture_page(
 )
 print(summary["request_count"], summary["graphql"]["query_count"])
 print(summary["records"]["searchReservations"]["record_count"])
+print(summary["session"])            # cookie_names, distinct_tokens, rotated
+print(summary["web_sockets"])        # count, frame_count
+print(summary["event_sources"])      # count, event_count
+print(summary["ok"], summary["verification"])
+
+verified = cdp_toolkit.verify_capture("/tmp/bdc-capture")
+diff = cdp_toolkit.diff_captures("/tmp/baseline/capture.json", "/tmp/current/capture.json")
+conformance = cdp_toolkit.replay_conformance("/tmp/bdc-capture/capture.har", strict=True)
+sweep = cdp_toolkit.sweep_capture(
+    "https://admin.booking.com/...", "/tmp/bdc-sweep",
+    step_js="window.__next()", operation="searchReservations",
+    id_field="id", expected_total=16,
+)
+crawl = cdp_toolkit.crawl_urls(["https://admin.booking.com/.../bookings"], "/tmp/bdc-crawl")
 
 hits = cdp_toolkit.search_sources(
     "http://127.0.0.1:9222", "searchReservations", target_url="admin.booking.com"
@@ -99,7 +142,12 @@ client = cdp_toolkit.export_client("/tmp/bookings.har", "/tmp/client")
 `cdp_toolkit.py mcp` speaks newline-delimited JSON-RPC (`initialize`,
 `tools/list`, `tools/call`, `shutdown`, `exit`). Tools:
 
-- `capture_page(url, out_dir, cdp_url?, wait_ms?, headless?, save_sources?)`
+- `capture_page(url, out_dir, cdp_url?, wait_ms?, headless?, save_sources?, storage_state?, save_storage_state?, extra_headers?, wait_for_operation?, wait_for_operation_timeout?, expected?, navigate?, action_js?)`
+- `sweep_capture(url, out_dir, step_js, operation?, id_field?, max_pages?, expected_total?, cdp_url?, headless?, wait_ms?, storage_state?, wait_for_operation?)`
+- `crawl_urls(urls, out_dir, cdp_url?, headless?, wait_ms?, storage_state?, resume?, wait_for_operation?)`
+- `verify_capture(capture_dir)`
+- `diff_captures(baseline_path, current_path)`
+- `replay_conformance(har_path, site?, operation?, expected?)`
 - `list_pages(cdp_url)`
 - `search_sources(cdp_url, query, regex?, match_case?, include_vendor?, url_filter?, max_results?, target_url?)`
 - `get_source_window(cdp_url, url, line, col?, before?, after?, max_line_chars?, target_url?)`
@@ -119,22 +167,40 @@ also fail closed.
   timings, status and resource type.
 - `capture.json` - `{url, title, capturedAt, requestCount, totalDurationMs,
   backend: "cdp", requests: [{requestId, url, method, statusCode, mimeType,
-  requestBody, responseBody, base64Encoded, durationMs, ...}]}`; directly
-  loadable by `extract_network.load_captures`.
+  requestBody, responseBody, base64Encoded, durationMs, ...}],
+  webSockets: [{requestId, url, frames: [{direction, timestamp, opcode,
+  payloadData}], closed, errors}], eventSources: [{requestId, url,
+  events: [{timestamp, eventName, eventId, data}]}], session: {cookie_names,
+  distinct_tokens, rotated}}`; directly loadable by
+  `extract_network.load_captures`.
 - `schema.graphql` - inferred SDL when at least one GraphQL query parsed.
 - `records-<operation>.jsonl` - extracted rows per operation, when found.
 - `sources/index.json` + `sources/*` - every page script fetched via
   `Debugger.getScriptSource`, with URL, script id, bytes, line range and
   source map URL.
+- `manifest.json` - schema `cdp-toolkit-manifest/1`, `kind` (`capture` /
+  `sweep` / `crawl`), `rawFiles` and `redactedFiles` (`path`, `bytes`,
+  `sha256`), `operations`, `records`, `verification` (`ok`, expected/actual
+  counts, per-check results), `session`, WebSocket/SSE counts, storage-state
+  metadata and `actionResult`. `verify` checks hashes, sizes, path traversal,
+  and the verification block.
+- `redacted/` - redacted `capture.json`, `capture.har`, `schema.graphql`,
+  `records-*.jsonl`, and `storage-state.json` when saved. Raw `ses` values
+  and cookie/localStorage secrets are replaced; business codes such as
+  `currencyCode` survive.
+- `storage-state.json` - Playwright-compatible `{cookies, origins}` when
+  `--save-storage-state` is used; raw file stays in the capture directory,
+  redacted copy is under `redacted/`.
 - `summary` JSON printed to stdout: request count, GraphQL query/operation
   counts, SDL bytes, per-operation record counts/paths, source count, runtime
-  exceptions.
+  exceptions, session/WebSocket/SSE summaries, verification result and
+  manifest path.
 
 ## Verification (run after last edit)
 
 ```bash
-python3 test_toolkit.py -v       # 5 helper tests
-python3 test_cdp_toolkit.py -v   # 7 end-to-end tests, headless Chrome
+python3 test_toolkit.py -v       # 6 helper tests
+python3 test_cdp_toolkit.py -v   # 13 end-to-end tests, headless Chrome
 ```
 
 `test_cdp_toolkit.py` starts a local HTTP fixture and headless Chrome, then
@@ -150,8 +216,23 @@ proves:
 - `export_client` produces an importable client that calls the live server,
   preserves `currencyCode`, redacts `ses` in query, URL and `:path` header, and
   rejects a site with no captures
-- MCP `initialize` / `tools/list` / `tools/call` (list pages, search sources)
-  and unknown-tool error
+- evidence manifest: expected count 2 passes; tampering a record file or
+  expecting 3 fails; redacted copies hide `ses` while preserving
+  `currencyCode`; `--strict` raises on mismatch
+- storage-state auth: injected cookie + localStorage and extra header reach
+  the page request; saved state captures cookie/localStorage; two `ses` tokens
+  report `rotated: true`; invalid storage state raises `ValueError`
+- WebSocket + SSE: sent/received frame `pong` and SSE event `hello` are
+  captured and counted in the manifest
+- `wait_for_operation`: delayed GraphQL request is awaited; a missing
+  operation times out with `CDPError`
+- sweep: two pages collect 3 unique rows, count 1 duplicate, stop on
+  `expected_total_reached`; `max_pages=1` with `expected_total=5` fails
+- crawl: two URLs complete; rerun skips both; unreachable URL records an
+  error and fails the run
+- MCP `initialize` / `tools/list` / `tools/call` including `capture_page`,
+  `sweep_capture`, `crawl_urls`, `verify_capture`, `diff_captures`,
+  `replay_conformance`, and unknown-tool error
 
 BDC baseline check (offline HARs, no live auth needed):
 
@@ -164,7 +245,8 @@ BDC baseline check (offline HARs, no live auth needed):
 ## Limitations
 
 - Requires Chrome/Chromium. CDP captures network bodies for requests the page
-  makes; it does not decrypt TLS or read WebSocket frames.
+  makes; WebSocket frames and SSE events are captured when `Network` emits
+  them, but TLS internals and non-CDP browser channels are not.
 - `hook` expression must evaluate to a function; `capture_return` uses
   `Debugger.getPossibleBreakpoints(..., restrictToFunction: true)` and captures
   the first return after the trigger. Recursive/multi-return calls need one
@@ -176,6 +258,17 @@ BDC baseline check (offline HARs, no live auth needed):
   a custom wait.
 - `export_client` generates stdlib `urllib` code and a `secrets.json` template;
   it does not implement auth refresh. Fill secrets from the signed-in profile
-  or cookies, never commit them.
+  or cookies, never commit them. Use `--storage-state` to inject a saved
+  Playwright state, or `--save-storage-state` to hand cookies/localStorage to
+  another tool; raw state files contain credentials.
+- `sweep` and `crawl` rely on the supplied `step_js`/`wait_ms` and stop rules;
+  they do not synthesize pagination controls or cursor tokens. `sweep` reads
+  records from the chosen operation's extracted JSONL.
+- `replay_conformance` replays captured JSON/GraphQL requests (including
+  mutation POSTs) against a strict local HAR replay and compares response
+  bodies/status; it proves mock parity, not live mutation side effects.
+  `diff` compares operation/endpoint/field/schema/count signals and treats
+  removed operations/endpoints/fields/schema lines and count decreases as
+  breaking.
 - MCP `capture_page` launches its own headless Chrome unless `cdp_url` is
   supplied; pass the signed-in endpoint to reuse cookies.
