@@ -22,7 +22,7 @@ turn the rules into checks live in `scripts/` (index: `scripts/README.md`).
 
 | Situation | Use | Why |
 |---|---|---|
-| Combined capture + source search + hook + snapshot + client export, stdlib only | **scripts/cdp_toolkit.py** | One CLI/MCP server; no extension or eight-tool install; steals the best mechanism from each tool. |
+| Combined capture + source search + hook + snapshot + client export + auth/sweep/crawl/verify/diff/conformance, stdlib only | **scripts/cdp_toolkit.py** | One CLI/MCP server; no extension or eight-tool install; steals the best mechanism from each tool. |
 | Clean wire capture; exact response bodies; scriptable extraction | **chrome-devtools-mcp** (default) | Direct CDP, no redaction, `get_network_request` saves exact body. |
 | All-in-one browser: capture + inspect + HAR + Python client | **rever-browser** | Built-in network store and `export_client`; no extension. |
 | Passive, compact GraphQL JSONL while you click the app | **api-reverse-engineer** | MAIN-world fetch/XHR hook; drops static noise; fix its redaction first. |
