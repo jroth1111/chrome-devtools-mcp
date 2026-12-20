@@ -28,3 +28,8 @@ Total: 447 source files (plus this README), ~3.6 MB.
 Not vendored: Wakaru and jsluice were used as installed CLIs during dogfooding
 (`~/.local/bin/wakaru`, `~/go/bin/jsluice`); their
 commands are in `../references/primitives.md`.
+
+Combined implementation: `../scripts/cdp_toolkit.py` distills the capture,
+source-search, breakpoint-hook, snapshot, SDL, client-export, and redaction
+mechanisms from these trees into one stdlib-only CLI/MCP server; it is not a
+verbatim upstream copy.

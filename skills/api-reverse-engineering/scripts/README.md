@@ -9,13 +9,16 @@ projects. They turn the control-layer rules into repeatable checks:
 | `extract_network.py` | Universal record extractor for HAR, ghostwire JSON, mcp-chrome JSON, api-reverse-engineer JSONL, and raw bodies; counts and verifies arrays. | rever-browser HAR/body store, mcp-chrome capture schema, ghostwire network schema, spectral operation pairing. |
 | `har_replay.py` | Replays a HAR on localhost with origin rewriting and GraphQL `operationName` routing so tools can be compared on identical responses after auth expires. | rever-browser HAR import, Wirebrowser local replay workflow. |
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured query documents + response values; no LLM key. | spectral's deterministic GraphQL analyzer (TypeRegistry -> SDL), stdlib reimplementation. |
+| `cdp_toolkit.py` | Combined CLI + MCP server: CDP capture -> HAR + bodies + SDL + records + sources, live source search/window, page snapshot, breakpoint hooks (args + return), client export, redaction. | chrome-devtools-mcp/rever/mcp-chrome capture, ghostwire breakpoint hooks, Wirebrowser source search, Browser.RE snapshot, spectral SDL, rever client export, ARE redaction fix. |
 | `test_toolkit.py` | Self-contained unittest suite: redaction preservation, all capture adapters, count-mismatch and malformed-query negatives, HAR replay routing/404s. | distilled from the dogfood assertions for the helpers above. |
+| `test_cdp_toolkit.py` | End-to-end headless-Chrome suite for `cdp_toolkit.py`: capture/SDL/records/sources, source search/window, snapshot, hook args+return, generated client, MCP server, plus negatives. | distilled from the combined toolkit behavior. |
 
  Run them from this directory (or add it to `PYTHONPATH`). No third-party
  packages are required.
 
 ```bash
-python3 test_toolkit.py -v   # 5 tests, stdlib only
+python3 test_toolkit.py -v       # 5 helper tests, stdlib only
+python3 test_cdp_toolkit.py -v   # 7 end-to-end tests, needs Chrome/Chromium
 ```
 
 ## redact.py
@@ -125,6 +128,48 @@ python3 graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
 - Malformed queries are reported in `errors`; if no query parses, `ok` is false
   and the CLI exits 1.
 
+## cdp_toolkit.py
+
+The combined best-of implementation. Stdlib-only Python; requires Chrome or
+Chromium for the CDP commands. Full details:
+`../references/cdp-toolkit.md`.
+
+```bash
+# Launch headless Chrome and capture page -> HAR, bodies, SDL, records, sources
+python3 cdp_toolkit.py capture https://example.test/app /tmp/capture
+
+# Or attach to a signed-in Chrome (--remote-debugging-port=9222)
+python3 cdp_toolkit.py capture https://example.test/app /tmp/capture \
+  --cdp http://127.0.0.1:9222
+
+# Live source search + numbered window (Wirebrowser mechanism)
+python3 cdp_toolkit.py search-sources --cdp http://127.0.0.1:9222 \
+  --target-url example.test searchReservations
+python3 cdp_toolkit.py get-source-window --cdp http://127.0.0.1:9222 \
+  --url https://example.test/app.js --line 120
+
+# Page inventory (Browser.RE Toolkit mechanism)
+python3 cdp_toolkit.py snapshot --cdp http://127.0.0.1:9222
+
+# Invisible breakpoint hook (ghostwire mechanism)
+python3 cdp_toolkit.py hook --cdp http://127.0.0.1:9222 \
+  --trigger "window.__fn(1, 2)" "window.__fn" --capture-return
+
+# Client generation (rever mechanism + boundary redaction)
+python3 cdp_toolkit.py export-client baseline/bookings.har /tmp/client \
+  --site https://admin.booking.com
+
+# MCP stdio server (9 tools: capture, sources, snapshot, hook, export, ...)
+python3 cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
+```
+
+`capture` writes `capture.har`, `capture.json` (mcp-chrome-compatible, loadable
+by `extract_network.py`), `schema.graphql` when GraphQL operations exist,
+`records-<operation>.jsonl` per extracted operation, and `sources/` with
+`index.json` plus each script source. `export-client` writes `api.json`,
+`client.py`, and `secrets.template.json`; URLs, headers, query values and
+bodies are redacted with `redact.py` (`currencyCode` preserved).
+
 ## Verification evidence (2026-12-19 dogfood baseline)
 
 - `extract_network.py`: bookings 16 / 9 properties / `totalRecords: 16`,
@@ -140,3 +185,13 @@ python3 graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
   `test_extract_har_and_negative_expect`, `test_graphql_sdl_and_malformed`,
   `test_har_replay_routing_and_negatives`,
   `test_redact_preserves_business_codes`), including red negatives.
+- `test_cdp_toolkit.py`: 7/7 tests pass (`test_list_pages_and_negative`,
+  `test_capture_har_sdl_records_and_sources`, `test_live_source_search_and_window`,
+  `test_snapshot_page`, `test_hook_captures_args_and_return`,
+  `test_export_client`, `test_mcp_server`), including unreachable URL,
+  missing script/line, non-function hook, no-call hook, no-capture site, and
+  unknown MCP tool negatives.
+- `cdp_toolkit.py` on BDC baseline HARs: 43 GraphQL queries -> 9,816-byte SDL;
+  `searchReservations` 16, `paymentOverviewPropertyDetailsPayoutQuery` 30,
+  `PayoutHistoryByDateRange` 12; `bookings.har` -> 10 endpoints, `ses`
+  redacted, no token in `api.json`.

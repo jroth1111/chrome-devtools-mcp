@@ -11,6 +11,7 @@ Baseline targets used for every run:
 
 | Tool | Mechanism | Observed on bookings | Observed on payments | Output size | Best for | Main trap |
 |---|---|---|---|---|---|---|
+| **cdp_toolkit.py** (unified) | Stdlib CDP capture + breakpoint hooks + source search + snapshot + deterministic SDL + client export + boundary redaction; CLI + MCP | 7/7 headless-Chrome tests; BDC HAR: 16 rows, 43 queries -> 9,816 B SDL | BDC HAR: 30 payoutDetails, 12 payout months | HAR + capture.json + SDL + records + sources + client | One dependency-free combined toolkit | Captures CDP HTTP only; requires Chrome/Chromium |
 | **chrome-devtools-mcp** | CDP via official MCP server (38 tools) | 16 rows from req 47; 11,938 B; 3-page run 26.50 s | 30 payoutDetails; 12 months after `LAST_YEAR` toggle; full flow 36.80 s | Exact body files + parsed JSON | Default clean wire capture and scripted extraction | `responseFilePath` not named in main skill; pending requests; fixed sleeps |
 | **rever-browser** | Rust/Servo browser with built-in network store; 194 tools; `revb` CLI | 16 rows; 11,938 B body; 22,464 B wrapper; 19.09 s incl. 12 s sleep | 30 + 12; 7,975 B and 5,560 B; 33.45 s incl. 24 s sleeps | HAR 287,579 B; 3 Python clients | All-in-one capture, HAR, client export | Six `bp_*` tools broken; `revb skill` ENOENT; request-list limit |
 | **api-reverse-engineer** | MV3 extension hooks `fetch`/XHR in page MAIN world; GraphQL preset | 51 rows; 322,658 B; `searchReservations` x2; all 200 | `paymentOverviewPropertyDetailsPayoutQuery` x1; `PayoutHistoryByDateRange` x1 | JSONL 322 KB; responses 39 KB | Passive compact GraphQL capture | Redacts any key containing `code`; leaks `ses` in URL |
@@ -34,15 +35,16 @@ Baseline targets used for every run:
 
 ## Selection heuristics
 
-1. **Need exact response bodies and repeatable automation:** chrome-devtools-mcp.
-2. **Need one tool that also exports HAR/clients and you can sign in once:** rever-browser.
-3. **Already clicking through the app and want only GraphQL traffic:** api-reverse-engineer (fix redaction).
-4. **Want one blocking call that returns the whole capture window:** mcp-chrome.
-5. **Need to find the code that builds/signs a request:** Wirebrowser source search.
-6. **Need everything at once for forensics, don't mind 14 MB:** ghostwire.
-7. **Need schemas/types/docs:** spectral for GraphQL SDL; mitmproxy2swagger for quick HAR REST paths.
-8. **Need a page map:** Browser.RE Toolkit; then switch to a wire tool for records.
-9. **No live browser:** webcrack/Wakaru + jsluice, then replay HAR.
+1. **Want one stdlib CLI/MCP combining capture, source search, hooks, snapshot, SDL, records, and client export:** `cdp_toolkit.py`.
+2. **Need exact response bodies and repeatable automation:** chrome-devtools-mcp.
+3. **Need one tool that also exports HAR/clients and you can sign in once:** rever-browser.
+4. **Already clicking through the app and want only GraphQL traffic:** api-reverse-engineer (fix redaction).
+5. **Want one blocking call that returns the whole capture window:** mcp-chrome.
+6. **Need to find the code that builds/signs a request:** Wirebrowser source search (or `cdp_toolkit.py search-sources`).
+7. **Need everything at once for forensics, don't mind 14 MB:** ghostwire.
+8. **Need schemas/types/docs:** spectral for GraphQL SDL; mitmproxy2swagger for quick HAR REST paths.
+9. **Need a page map:** Browser.RE Toolkit (or `cdp_toolkit.py snapshot`); then switch to a wire tool for records.
+10. **No live browser:** webcrack/Wakaru + jsluice, then replay HAR.
 
 ## Control-layer takeaway
 

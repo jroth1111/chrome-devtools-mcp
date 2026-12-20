@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""End-to-end tests for ``cdp_toolkit.py`` using headless Chrome.
+
+Run from this directory: ``python3 test_cdp_toolkit.py -v``.
+
+These are behavioral tests, not source-text checks.  They exercise capture,
+GraphQL SDL/record extraction, live source search/window, page snapshot,
+breakpoint hooks (args + return value), generated client, and the MCP server.
+Negative cases prove each probe can fail.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import cdp_toolkit
+import extract_network
+
+HERE = Path(__file__).resolve().parent
+
+INDEX_HTML = """<!doctype html>
+<html>
+<head><title>Toolkit Test</title></head>
+<body>
+  <form id="search" action="/submit" method="post">
+    <input name="q" value="hello">
+    <button type="submit">Go</button>
+  </form>
+  <a href="/next">Next page</a>
+  <script>localStorage.setItem("demo", "1");</script>
+  <script src="/app.js"></script>
+</body>
+</html>
+"""
+
+APP_JS = """function __testAdd(a, b) {
+  return a + b;
+}
+window.__testAdd = __testAdd;
+window.__ready = true;
+fetch('/dml/graphql.json?ses=abc123&currencyCode=AUD', {
+  method: 'POST',
+  headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({
+    operationName: 'GetItems',
+    query: 'query GetItems { items { id name } }',
+    variables: {}
+  })
+}).then(function (r) { return r.json(); }).then(function (d) {
+  window.__items = d.data.items;
+});
+"""
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):  # keep test output clean
+        return
+
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if path == "/index.html":
+            self._send(200, INDEX_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/app.js":
+            self._send(200, APP_JS.encode(), "application/javascript; charset=utf-8")
+        elif path == "/api/items":
+            self._send(200, json.dumps({"items": [{"id": 1}]}).encode(), "application/json")
+        elif path == "/next":
+            self._send(200, b"next", "text/plain")
+        else:
+            self._send(404, b"not found", "text/plain")
+
+    def do_POST(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        path = urlsplit(self.path).path
+        if path == "/dml/graphql.json":
+            payload = {"data": {"items": [{"id": 1, "name": "alpha"}, {"id": 2, "name": "beta"}]}}
+            self._send(200, json.dumps(payload).encode(), "application/json")
+        elif path == "/submit":
+            self._send(200, json.dumps({"ok": True}).encode(), "application/json")
+        else:
+            self._send(404, b"not found", "text/plain")
+
+
+class CDPToolkitTests(unittest.TestCase):
+    server: ThreadingHTTPServer
+    chrome: cdp_toolkit.ChromeProcess
+    base_url: str
+    page_target: dict
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        cls.server_thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.server_thread.start()
+        cls.base_url = f"http://127.0.0.1:{cls.server.server_address[1]}"
+        try:
+            cls.chrome = cdp_toolkit.launch_chrome(headless=True)
+        except Exception as exc:  # pragma: no cover - environment guard
+            cls.server.shutdown()
+            raise unittest.SkipTest(f"headless Chrome unavailable: {exc}")
+        cls.page_target = cdp_toolkit.create_page(cls.chrome.cdp_url, cls.base_url + "/index.html")
+        time.sleep(1.2)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        try:
+            cls.chrome.close()
+        finally:
+            cls.server.shutdown()
+            cls.server.server_close()
+
+    def test_list_pages_and_negative(self) -> None:
+        pages = cdp_toolkit.list_pages(self.chrome.cdp_url)
+        self.assertTrue(any((p.get("url") or "").startswith(self.base_url) for p in pages), pages)
+        with self.assertRaises(Exception):
+            cdp_toolkit.list_pages("http://127.0.0.1:1")
+
+    def test_capture_har_sdl_records_and_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            summary = cdp_toolkit.capture_page(
+                self.base_url + "/index.html",
+                td,
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=900,
+                timeout=20,
+            )
+            self.assertGreaterEqual(summary["request_count"], 3, summary)
+            har_path = Path(summary["har"])
+            capture_path = Path(summary["capture_json"])
+            self.assertTrue(har_path.exists())
+            self.assertTrue(capture_path.exists())
+            self.assertTrue(summary["graphql"]["query_count"] >= 1, summary["graphql"])
+            sdl_path = Path(summary["graphql"]["sdl_path"])
+            self.assertTrue(sdl_path.exists())
+            self.assertIn("items", sdl_path.read_text(encoding="utf-8"))
+            self.assertIn("GetItems", [op["name"] for op in summary["graphql"]["operations"]])
+            record = summary["records"]["GetItems"]
+            self.assertTrue(record["ok"], record)
+            self.assertEqual(record["record_count"], 2, record)
+            self.assertEqual(Path(record["records_path"]).read_text(encoding="utf-8").count("\n"), 2)
+            self.assertEqual(record["array_path"], "$.items")
+
+            captures = extract_network.load_captures(har_path)
+            gql = [c for c in captures if c.operation_name == "GetItems"]
+            self.assertEqual(len(gql), 1)
+            self.assertIn("GetItems", gql[0].request_body or "")
+            self.assertEqual(len(gql[0].response_json["data"]["items"]), 2)
+
+            index = json.loads((Path(td) / "sources" / "index.json").read_text(encoding="utf-8"))
+            app_entry = next(item for item in index if item["url"].endswith("/app.js"))
+            app_source = (Path(td) / "sources" / app_entry["file"]).read_text(encoding="utf-8")
+            self.assertIn("function __testAdd", app_source)
+            self.assertIn("__testAdd", app_source)
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(cdp_toolkit.CDPError):
+                cdp_toolkit.capture_page(
+                    "http://127.0.0.1:1/unreachable",
+                    td,
+                    cdp_url=self.chrome.cdp_url,
+                    wait_ms=50,
+                    timeout=5,
+                )
+
+    def test_live_source_search_and_window(self) -> None:
+        result = cdp_toolkit.search_sources(
+            self.chrome.cdp_url, "__testAdd", target_url=self.base_url
+        )
+        self.assertGreaterEqual(result["match_count"], 1, result)
+        self.assertGreaterEqual(result["scripts_searched"], 1, result)
+        match = result["matches"][0]
+        self.assertTrue(match["url"].endswith("/app.js"), match)
+        self.assertIn("__testAdd", match["snippet"])
+        self.assertGreaterEqual(match["line"], 1)
+
+        miss = cdp_toolkit.search_sources(
+            self.chrome.cdp_url, "definitely_not_in_any_script_xyz", target_url=self.base_url
+        )
+        self.assertEqual(miss["match_count"], 0, miss)
+        self.assertFalse(miss["truncated"])
+
+        window = cdp_toolkit.get_source_window(
+            self.chrome.cdp_url,
+            self.base_url + "/app.js",
+            match["line"],
+            before=2,
+            after=4,
+            target_url=self.base_url,
+        )
+        self.assertIn("function __testAdd", window["window"])
+        self.assertIn("return a + b;", window["window"])
+        self.assertIn(">", window["window"])
+        self.assertEqual(window["url"], self.base_url + "/app.js")
+
+        with self.assertRaises(cdp_toolkit.CDPError):
+            cdp_toolkit.get_source_window(
+                self.chrome.cdp_url,
+                self.base_url + "/missing.js",
+                1,
+                target_url=self.base_url,
+            )
+        with self.assertRaises(ValueError):
+            cdp_toolkit.get_source_window(
+                self.chrome.cdp_url,
+                self.base_url + "/app.js",
+                99999,
+                target_url=self.base_url,
+            )
+
+    def test_snapshot_page(self) -> None:
+        snap = cdp_toolkit.snapshot_page(self.chrome.cdp_url, target_url=self.base_url)
+        self.assertTrue(snap["url"].startswith(self.base_url + "/index.html"), snap)
+        self.assertEqual(snap["title"], "Toolkit Test")
+        self.assertEqual(len(snap["forms"]), 1)
+        self.assertTrue(snap["forms"][0]["action"].endswith("/submit"))
+        self.assertEqual(snap["forms"][0]["fields"][0]["name"], "q")
+        self.assertTrue(any(link["href"].endswith("/next") for link in snap["links"]))
+        self.assertTrue(any(script["src"].endswith("/app.js") for script in snap["scripts"]))
+        self.assertEqual(snap["storage"]["local"].get("demo"), "1")
+        self.assertTrue(any(r.endswith("/app.js") for r in snap["resources"]))
+
+    def test_hook_captures_args_and_return(self) -> None:
+        call = cdp_toolkit.run_hook(
+            self.chrome.cdp_url,
+            "window.__testAdd",
+            trigger="window.__testAdd(2, 3)",
+            target_url=self.base_url,
+            timeout=8,
+        )
+        self.assertTrue(call["done"], call)
+        self.assertEqual(call["captures"][0]["args"], [2, 3], call)
+        self.assertEqual(call["errors"], [], call)
+
+        ret = cdp_toolkit.run_hook(
+            self.chrome.cdp_url,
+            "window.__testAdd",
+            trigger="window.__testAdd(10, 5)",
+            capture_return=True,
+            target_url=self.base_url,
+            timeout=8,
+        )
+        self.assertTrue(ret["done"], ret)
+        self.assertEqual(ret["pairs"][0]["args"], [10, 5], ret)
+        self.assertEqual(ret["pairs"][0]["returnValue"], 15, ret)
+
+        miss = cdp_toolkit.run_hook(
+            self.chrome.cdp_url,
+            "window.__testAdd",
+            trigger="1 + 1",
+            target_url=self.base_url,
+            timeout=0.3,
+        )
+        self.assertFalse(miss["done"], miss)
+        self.assertEqual(miss["captures"], [])
+
+        with self.assertRaises(cdp_toolkit.CDPError):
+            cdp_toolkit.run_hook(
+                self.chrome.cdp_url,
+                "123",
+                trigger="1",
+                target_url=self.base_url,
+                timeout=2,
+            )
+
+    def test_export_client(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            summary = cdp_toolkit.capture_page(
+                self.base_url + "/index.html",
+                Path(td) / "capture",
+                cdp_url=self.chrome.cdp_url,
+                wait_ms=900,
+                timeout=20,
+            )
+            client_dir = Path(td) / "client"
+            exported = cdp_toolkit.export_client(summary["har"], client_dir)
+            self.assertGreaterEqual(exported["endpoint_count"], 1, exported)
+            api = json.loads((client_dir / "api.json").read_text(encoding="utf-8"))
+            endpoint = next(e for e in api["endpoints"] if e["operationName"] == "GetItems")
+            self.assertEqual(endpoint["method"], "POST")
+            self.assertEqual(endpoint["query"]["currencyCode"], "AUD")
+            self.assertEqual(endpoint["query"]["ses"], "[REDACTED]")
+            self.assertIn("ses", endpoint["query"])
+            self.assertNotIn("abc123", (client_dir / "api.json").read_text(encoding="utf-8"))
+            self.assertNotIn("abc123", (client_dir / "secrets.template.json").read_text(encoding="utf-8"))
+            self.assertNotIn("abc123", str(endpoint["headers"].get(":path", "")))
+            secrets = json.loads((client_dir / "secrets.template.json").read_text(encoding="utf-8"))
+            self.assertIn("ses", secrets["query"])
+            self.assertTrue((client_dir / "client.py").exists())
+
+            # Generated client must be importable and actually call the live server.
+            (client_dir / "secrets.json").write_text(
+                json.dumps({"query": {"ses": "abc123"}}), encoding="utf-8"
+            )
+            spec = importlib.util.spec_from_file_location("generated_client", client_dir / "client.py")
+            assert spec and spec.loader
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.assertIn(endpoint["name"], module.list_endpoints())
+            response = getattr(module, endpoint["name"])()
+            self.assertEqual(len(response["data"]["items"]), 2, response)
+
+            with self.assertRaises(ValueError):
+                cdp_toolkit.export_client(summary["har"], Path(td) / "bad", site="https://no-such.example")
+
+    def test_mcp_server(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            capture_dir = str(Path(td) / "mcp-capture")
+            requests = [
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test"}},
+                },
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "list_pages", "arguments": {}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_sources",
+                        "arguments": {"query": "__testAdd", "target_url": self.base_url},
+                    },
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "no_such_tool", "arguments": {}},
+                },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "capture_page",
+                        "arguments": {
+                            "url": self.base_url + "/index.html",
+                            "out_dir": capture_dir,
+                            "cdp_url": self.chrome.cdp_url,
+                            "wait_ms": 700,
+                        },
+                    },
+                },
+                {"jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": {}},
+                {"jsonrpc": "2.0", "method": "exit"},
+            ]
+            payload = "\n".join(json.dumps(item) for item in requests) + "\n"
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "cdp_toolkit.py"), "mcp", "--cdp", self.chrome.cdp_url],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=25,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            by_id = {reply["id"]: reply for reply in replies if "id" in reply}
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "api-reverse-engineering-toolkit")
+            tool_names = {tool["name"] for tool in by_id[2]["result"]["tools"]}
+            self.assertTrue({"capture_page", "search_sources", "run_hook", "export_client", "graphql_sdl"} <= tool_names)
+            pages_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
+            self.assertTrue(any((p.get("url") or "").startswith(self.base_url) for p in pages_payload))
+            search_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
+            self.assertGreaterEqual(search_payload["match_count"], 1, search_payload)
+            self.assertFalse(by_id[4]["result"]["isError"])
+            self.assertTrue(by_id[5]["result"]["isError"])
+            self.assertIn("unknown tool", by_id[5]["result"]["content"][0]["text"])
+            capture_payload = json.loads(by_id[6]["result"]["content"][0]["text"])
+            self.assertTrue(Path(capture_payload["har"]).exists())
+            self.assertEqual(capture_payload["records"]["GetItems"]["record_count"], 2)
+            self.assertFalse(by_id[6]["result"]["isError"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

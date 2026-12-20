@@ -22,6 +22,7 @@ turn the rules into checks live in `scripts/` (index: `scripts/README.md`).
 
 | Situation | Use | Why |
 |---|---|---|
+| Combined capture + source search + hook + snapshot + client export, stdlib only | **scripts/cdp_toolkit.py** | One CLI/MCP server; no extension or eight-tool install; steals the best mechanism from each tool. |
 | Clean wire capture; exact response bodies; scriptable extraction | **chrome-devtools-mcp** (default) | Direct CDP, no redaction, `get_network_request` saves exact body. |
 | All-in-one browser: capture + inspect + HAR + Python client | **rever-browser** | Built-in network store and `export_client`; no extension. |
 | Passive, compact GraphQL JSONL while you click the app | **api-reverse-engineer** | MAIN-world fetch/XHR hook; drops static noise; fix its redaction first. |
@@ -37,6 +38,27 @@ turn the rules into checks live in `scripts/` (index: `scripts/README.md`).
 
 Full comparison and observed timings: `references/tool-matrix.md`.
 Shortest verified route for every tool: `references/happy-paths.md`.
+
+## Unified toolkit (`scripts/cdp_toolkit.py`)
+
+When you want the combined best-of without installing the individual tools,
+use the stdlib-only CLI or its MCP stdio server. It implements CDP capture
+from `document_start`, HAR + mcp-chrome-compatible bodies, deterministic
+GraphQL SDL + record extraction, live source search/window, page snapshot,
+invisible function-call breakpoint hooks (args + return), generated Python
+client, and boundary-aware redaction:
+
+```bash
+python3 scripts/cdp_toolkit.py capture <url> /tmp/capture --cdp http://127.0.0.1:9222
+python3 scripts/cdp_toolkit.py search-sources --cdp http://127.0.0.1:9222 <query>
+python3 scripts/cdp_toolkit.py snapshot --cdp http://127.0.0.1:9222
+python3 scripts/cdp_toolkit.py hook --cdp http://127.0.0.1:9222 --capture-return --trigger "window.__fn(1)" "window.__fn"
+python3 scripts/cdp_toolkit.py export-client baseline/bookings.har /tmp/client --site https://admin.booking.com
+python3 scripts/cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
+```
+
+Full command, MCP tool, output-schema, and limitation details:
+`references/cdp-toolkit.md`. End-to-end tests: `scripts/test_cdp_toolkit.py`.
 
 ## Method rules worth stealing
 
@@ -76,6 +98,8 @@ examples: `scripts/README.md`.
 | `extract_network.py` | Extract records from HAR, ghostwire JSON, mcp-chrome JSON, api-reverse-engineer JSONL, or raw body; reports `array_path`, counts, unique count, `totalRecords`; `--expect` fails on mismatch. |
 | `har_replay.py` | Replay a HAR on localhost with origin rewriting and GraphQL `operationName` routing; makes tools comparable after auth expires. |
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured queries + responses; no LLM key. |
+| `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export, redaction; CLI + MCP server. |
+| `test_cdp_toolkit.py` | End-to-end headless-Chrome tests for `cdp_toolkit.py`, including negative cases. |
 
 Quick BDC baseline:
 
@@ -207,6 +231,7 @@ python3 scripts/graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
 - `references/automatiq.md` - MCP recorder, session artifacts, vision config.
 - `references/breakinggood.md` - capture-only JSON, rebuild, repo scan, MCP.
 - `references/primitives.md` - webcrack, Wakaru, jsluice, mitmproxy2swagger.
+- `references/cdp-toolkit.md` - unified stdlib toolkit: mechanisms, CLI, MCP tools, schemas, limitations.
 - `scripts/README.md` - executable helpers: redaction, extraction, HAR replay, GraphQL SDL.
 - `upstream/README.md` - vendored upstream skills/control docs + provenance.
 - `upstream-code/README.md` - vendored upstream source trees + provenance.

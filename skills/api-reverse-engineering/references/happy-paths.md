@@ -17,6 +17,7 @@ on Booking.com. Upstream source skills/control docs are vendored in
 
 | Tool | Happy path in one line | End state | Evidence |
 |---|---|---|---|
+| **cdp_toolkit.py** (unified) | `capture <url> <out_dir>` (or `--cdp`) -> read `capture.har` / `capture.json` / `schema.graphql` / `records-*.jsonl` / `sources/`; live: `search-sources`, `get-source-window`, `snapshot`, `hook`; export: `export-client`; MCP: `mcp` | HAR + bodies + SDL + records + sources + generated client | 7/7 end-to-end tests; BDC baseline 43 queries -> 9,816 B SDL, 16/30/12 rows, 10 endpoints |
 | **chrome-devtools-mcp** | normal-mode MCP -> `navigate_page` -> `wait_for` -> `list_network_requests` -> `get_network_request(responseFilePath)` -> parse | exact response body + normalized rows | 16 reservations / 9 properties from 11,938 B; 30 payoutDetails; 12 payout months; 3 pages in 26.50 s |
 | **rever-browser** | sign in once -> `revb run script.mjs` -> `browser_navigate` -> `list_requests` -> `get_request` -> optional `export_har` / `export_client` | body + HAR + Python clients | 16 / 30 / 12 records; HAR 287,579 B; 3 clients; 19.09 s and 33.45 s incl. fixed sleeps |
 | **api-reverse-engineer** | load MV3 extension -> GraphQL preset -> Start -> browse -> Stop -> Download JSONL -> parse `response.body` | compact GraphQL JSONL | 51 rows / 322,658 B; 25 operations; `searchReservations` x2; all 200 |
@@ -32,6 +33,31 @@ on Booking.com. Upstream source skills/control docs are vendored in
 | **reverseloom** | `pip install -e .` -> `python -m reverseloom --web` -> configure model -> chat URL/task; agent loads `web-crawl` or `deep-reverse` | data file / crawler / verified client | source-verified only (`2ef5959`) |
 | **AutomatiQ** | `pip install automatiq` -> MCP `start_recording(url)` -> browse -> close/`stop_recording` -> `wait_for_completion` -> read `readme_path` | session dump + agent script | source-verified only (`af16de4`) |
 | **breakinggood** | `npx breakinggood <url> --capture-only` (data) or `npx breakinggood <url>` (rebuild); MCP `capture_site` | `.breakinggood/capture.json` + screenshots / React + mock | source-verified only (`5bcc239`) |
+
+## 0. cdp_toolkit.py (unified best-of)
+
+**Prerequisites:** Python 3.10+ and Chrome/Chromium; no third-party packages.
+For a signed-in page, start Chrome with `--remote-debugging-port=9222` and
+reuse that profile, or let `capture` launch headless Chrome.
+
+1. `python3 scripts/cdp_toolkit.py capture <url> <out_dir> [--cdp http://127.0.0.1:9222]`
+2. Read `capture.har`, `capture.json` (mcp-chrome-compatible, loadable by
+   `extract_network.py`), `schema.graphql`, `records-<operation>.jsonl`, and
+   `sources/index.json` plus script sources.
+3. For live reverse engineering: `search-sources`, `get-source-window`,
+   `snapshot`, and `hook` (with `--trigger` and `--capture-return`).
+4. Generate a client from a HAR: `export-client <har> <out_dir> --site <origin>`.
+5. Run the MCP stdio server: `python3 scripts/cdp_toolkit.py mcp --cdp <url>`.
+
+**End state:** HAR + exact bodies + deterministic GraphQL SDL + normalized
+records + script sources + generated client; redaction preserves
+`currencyCode` and removes `ses`.
+
+**Verified:** `python3 scripts/test_cdp_toolkit.py -v` -> 7/7 tests; BDC
+baseline HARs -> 43 GraphQL queries / 9,816-byte SDL, `searchReservations`
+16, `paymentOverviewPropertyDetailsPayoutQuery` 30,
+`PayoutHistoryByDateRange` 12, bookings HAR -> 10 endpoints with `ses`
+redacted.
 
 ## 1. chrome-devtools-mcp (default)
 
