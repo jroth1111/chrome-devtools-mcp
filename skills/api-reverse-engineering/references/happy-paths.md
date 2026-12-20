@@ -1,0 +1,315 @@
+# Happy paths (shortest verified route per tool)
+
+A **happy path** is the shortest route from a working prerequisite state to the
+target artifact, assuming auth/setup is already done and no error occurs. It is
+not a troubleshooting guide; traps stay in the per-tool references and in
+`tool-matrix.md`.
+
+Scope: the 12 projects dogfooded on Booking.com admin on 2026-12-19 — eight
+integrated tools plus four static primitives. "Verified" means the step was run
+against that app (or its HAR replay) during the dogfood; documented-only steps
+are marked.
+
+## Quick table
+
+| Tool | Happy path in one line | End state | Dogfood evidence |
+|---|---|---|---|
+| **chrome-devtools-mcp** | normal-mode MCP -> `navigate_page` -> `wait_for` -> `list_network_requests` -> `get_network_request(responseFilePath)` -> parse | exact response body + normalized rows | 16 reservations / 9 properties from 11,938 B; 30 payoutDetails; 12 payout months; 3 pages in 26.50 s |
+| **rever-browser** | sign in once -> `revb run script.mjs` -> `browser_navigate` -> `list_requests` -> `get_request` -> optional `export_har` / `export_client` | body + HAR + Python clients | 16 / 30 / 12 records; HAR 287,579 B; 3 clients; 19.09 s and 33.45 s incl. fixed sleeps |
+| **api-reverse-engineer** | load MV3 extension -> GraphQL preset -> Start -> browse -> Stop -> Download JSONL -> parse `response.body` | compact GraphQL JSONL | 51 rows / 322,658 B; 25 operations; `searchReservations` x2; all 200 |
+| **mcp-chrome** | extension + bridge -> `chrome_network_capture start {needResponseBody:true}` -> interact -> `stop` -> filter `requests` | one JSON capture with bodies | 31 reqs / 8 GraphQL; 33 reqs / 15 GraphQL; 11,938 B body; 496-501 KB output |
+| **ghostwire** | `ghostwire.attach(url)` (or CLI `--out`) -> filter `network` by operation URL + status 200 -> parse `body` | unfiltered forensic dump + selected payloads | 67 / 72 network entries; 9 / 15 GraphQL; 8.01 s / 7.69 s; ~14 MB each |
+| **Wirebrowser** | launch Electron + MCP -> open page -> click **Continue All** until blocked 0 -> `list_requests` -> `get_request`; source search via `search_sources` | request body + source hit | 21 rows; request 42 = 19,667 B incl. 11,938 B body; payments 50 reqs / 30 payoutDetails; source search 0.04-0.08 s |
+| **Browser.RE Toolkit** | inject `SiteSnapshotter/injector.js` -> `run({mode:"intel"})` -> `exportChunks` -> `SiteReconstructor` | 30-file page inventory + report | 0.1 s / 0.0 s snapshots; 30 files each; reports 1.3-1.5 MB |
+| **spectral** | build capture bundle -> `graphql analyze` -> `openapi analyze` | GraphQL SDL + OpenAPI | SDL 0.898 s / 49 types / 8,177 B; OpenAPI 13.555 s / 7 paths / 232 KB |
+| **webcrack** | `npx webcrack bundle.js -o out/` -> `rg` operation names | decompiled JS tree | 1,255 files / 15.4 MB across 6 bundles; `searchReservations` x4 |
+| **Wakaru** | `wakaru bundle.js -o out/` -> `rg` operation names | decompiled JS tree | 731 files / 6.4 MB; `searchReservations` x3 |
+| **jsluice** | `jsluice urls bundle.js > urls.txt` | URL list | 618 URLs / 93,431 B; 0 secrets |
+| **mitmproxy2swagger** | pass 1 HAR -> edit `x-path-templates` -> pass 2 | OpenAPI YAML | 7 paths / 44,170 B; OpenAPI 3.0.0 |
+
+## 1. chrome-devtools-mcp (default)
+
+**Prerequisites:** normal-mode MCP server (not `--slim`), a persistent Chrome
+profile signed in to the target, `pageId` from `list_pages`.
+
+1. `navigate_page` to the target URL.
+2. `wait_for` expected page text (or bounded polling until the operation fires).
+3. `list_network_requests` with `resourceTypes:["xhr","fetch"]`,
+   `pageSize:200`; find the request for the target operation.
+4. `get_network_request` with `pageId`, `reqid`, and
+   `responseFilePath:"/tmp/capture/<operation>.network-response"`.
+5. Read the saved file, parse JSON, extract `data.<operation>`, compare record
+   count with `totalRecords` / the UI count.
+
+**End state:** exact response body on disk and normalized records. Do not print
+the body through the model context; the body is in the saved file.
+
+**Verified:** 3-page run 26.50 s; `get_network_request` 0.0 s; bookings
+`searchReservations` 11,938 B -> 16 reservations / 9 properties. Full response
+plus payout toggle 36.80 s. `navigate_page` 2.6 s.
+
+## 2. rever-browser
+
+**Prerequisites:** Rever app running; `revb install`; sign in inside Rever once
+(or import cookies for the target domains). `revb skill` may fail ENOENT; use
+the repo's `skills/rever/cli.md`.
+
+1. Drive the page from a `revb run script.mjs` script (tools are available as
+   globals and via `rev.call`):
+
+   ```js
+   await rev.call('browser_navigate', {url});
+   await new Promise(r => setTimeout(r, 12000)); // or poll list_requests
+   const reqs = await rev.call('list_requests', {host, limit: 100});
+   const req = await rev.call('get_request', {requestId});
+   ```
+
+2. Or inspect interactively with `revb call list_requests --host <host>
+   --limit 100`, `revb call list_endpoints --host <host>`, and
+   `revb call get_request --requestId <id>`.
+3. Optional export: `revb call export_har --path /tmp/rever/bookings.har` and
+   `revb call export_client --requestId <id> --lang python`.
+4. Parse the response body from `get_request` / the script output; redact
+   session values before sharing.
+
+**End state:** exact body, optional HAR (body-bearing requests only), and a
+Python `requests` client.
+
+**Verified:** bookings 19.09 s incl. 12 s sleep, 16 rows / 9 properties;
+payments overview + payouts 33.45 s incl. sleeps, 30 `payoutDetails` + 12
+`payoutHistoryMonths`; HAR 287,579 B; 3 clients generated. `list_requests`
+default limit can truncate; pass `limit: 100`.
+
+## 3. api-reverse-engineer
+
+**Prerequisites:** unpacked MV3 extension loaded; target tab open. Patch the
+default redaction list first (do not match any key containing `code`; redact
+`ses=` in URLs).
+
+1. Open the extension popup on the target tab; choose the **GraphQL** preset.
+2. Click **Start Recording**.
+3. Use the page normally (filters, toggles, pagination) so the target
+   operations fire.
+4. Click **Stop -> Download JSONL**.
+5. Parse each JSONL row's `response.body` (stringified JSON), select
+   `data.<operation>`, and preserve business codes (`currencyCode`,
+   `countryCode`, `propertyCountryCode`).
+
+**End state:** compact GraphQL-only JSONL plus selected operation responses.
+
+**Verified:** 51 rows / 322,658 B over a 52.5 s passive window; all POST
+`/dml/graphql.json`, all 200; 25 distinct operations; `searchReservations` x2;
+`paymentOverviewPropertyDetailsPayoutQuery` x1; `PayoutHistoryByDateRange` x1.
+Popup flow is the documented equivalent of the dogfood's extension service
+worker calls.
+
+## 4. mcp-chrome
+
+**Prerequisites:** extension loaded, native bridge installed
+(`mcp-chrome-bridge`), MCP HTTP server running on `127.0.0.1:12306`, and a real
+target tab open (not `about:blank`).
+
+1. Start capture with response bodies:
+
+   ```json
+   {"tool":"chrome_network_capture","arguments":{"action":"start","needResponseBody":true}}
+   ```
+
+2. Navigate or trigger the app interaction. Wait for the target operation.
+3. Stop:
+
+   ```json
+   {"tool":"chrome_network_capture","arguments":{"action":"stop"}}
+   ```
+
+4. Filter `result.requests` by URL (e.g. `/dml/graphql.json`) and parse
+   `r.responseBody`. Trust the `requests` array, not stale `tabUrl`/`tabTitle`
+   summary fields.
+
+**End state:** one JSON object containing the whole capture window with
+response bodies.
+
+**Verified:** bookings 31 requests / 8 GraphQL, 11,938 B body, 496,036 B output,
+13,114 ms window; payments 33 requests / 15 GraphQL, 7,975 B + 5,608 B bodies,
+501,301 B output, 4,035 ms window; start/stop ~0.02 s each.
+
+## 5. ghostwire
+
+**Prerequisites:** Chrome available to ghostwire; for an authenticated site,
+point it at a replay URL or a session that does not need a fresh login (dogfood
+used local HAR replay).
+
+1. One-call Python capture:
+
+   ```python
+   import ghostwire
+   dump = ghostwire.attach(url)
+   # dump keys: targets, scripts, network, captures, corpus, string_traces
+   ```
+
+   Or CLI (documented): `python3 -m ghostwire <url> --seconds 8 --out trace.json`.
+
+2. Filter `dump["network"]` for the operation URL and `status == 200`.
+3. Parse `req["body"]` (may be a dict or JSON string) and select
+   `data.<operation>`.
+
+**End state:** unfiltered forensic dump plus selected operation payloads.
+
+**Verified:** bookings 8.01 s, 14,363,792 B, 32 scripts, 67 network entries,
+9 GraphQL (8 bodies), 6 captures, 1 corpus; payments 7.69 s, 14,498,794 B, 29
+scripts, 72 network entries, 15 GraphQL. Payloads included 11,938 B
+`searchReservations`, 7,975 B overview payout, 5,608 B pending-bank payout.
+
+## 6. Wirebrowser
+
+**Prerequisites:** Electron app built and running with its Chrome 143; MCP
+server reachable at `127.0.0.1:17655/mcp` with the configured bearer token.
+
+1. Open the target page in Wirebrowser.
+2. Release its request interceptor: click **Continue All Blocked Requests** in
+   the UI and repeat until the blocked count is 0. This is required before
+   navigation/GraphQL completes.
+3. Call MCP `list_requests`; find the target request id.
+4. Call `get_request` with that id to get the full request/response.
+5. For source/runtime investigation: `search_sources` -> `get_source_window`
+   (optional `run_with_hooks` / `save_hooks_script`).
+
+**End state:** full request/response plus source hits (or hooked runtime
+values).
+
+**Verified:** bookings `navigate` timed out at 30.0 s; 8 release rounds /
+17.71 s; final DOM 21 rows; request 42 19,667 B incl. 11,938 B body. Payments
+overview 50 requests / 15 GraphQL / 30 `payoutDetails`; 9 release rounds /
+24.1 s. Source search 0.04-0.08 s.
+
+## 7. Browser.RE Toolkit
+
+**Prerequisites:** target page loaded; `SiteSnapshotter/injector.js` available;
+optional `pwsh` for SDK/mock zip generation.
+
+1. Inject `injector.js` in the page (DevTools Console or Playwright
+   `page.evaluate`).
+2. Run:
+
+   ```js
+   SiteSnapshotter.watch()
+   const pack = await SiteSnapshotter.run({ mode: "intel", download: false })
+   await SiteSnapshotter.exportChunks(pack)
+   ```
+
+3. Save the exported chunks as a capture folder.
+4. Reconstruct:
+
+   ```sh
+   cd SiteReconstructor
+   npm run reconstruct -- --input <capture-folder> --output <report-folder>
+   ```
+
+5. Use `endpoints.json`, `network.json`, and the report for page/site
+   inventory; switch to chrome-devtools-mcp for exact record bodies.
+
+**End state:** 30-file capture plus HTML report, `data/` (17 files), and
+`exports/` (45 files).
+
+**Verified:** snapshot 0.1 s bookings / 0.0 s payments; 30 files each; capture
+1,945,383 B / 1,861,761 B; reports 1,482,905 B / 1,308,776 B. Without `pwsh`,
+`typescript_sdk_export.json` reports `bundle_failed` and
+`mock_server_export.json` reports `generation_failed`.
+
+## 8. spectral
+
+**Prerequisites:** capture bundle under
+`spectral-home/apps/<app>/captures/<capture-id>/` with `manifest.json` and
+`traces/`; config with a live Anthropic model (e.g. `claude-sonnet-4-6`) and
+`ANTHROPIC_API_KEY`.
+
+1. Extract GraphQL SDL (deterministic, no LLM):
+
+   ```sh
+   spectral graphql analyze <app> -o /tmp/spectral-out/<app>
+   ```
+
+2. Synthesize OpenAPI (LLM):
+
+   ```sh
+   spectral openapi analyze <app> -o /tmp/spectral-out/<app>
+   ```
+
+3. Use the SDL for operation types and the OpenAPI for REST paths; get records
+   from a capture tool.
+
+**End state:** `<app>.graphql` and `<app>.yaml`.
+
+**Verified:** 212 traces, 59 kept under `admin.booking.com`; SDL 0.898 s, 49
+types, 11 root Query fields, 8,177 B; OpenAPI 13.555 s, 7 paths / 7 operations,
+232,405 B, 6,441 input / 873 output tokens. The documented default
+`claude-sonnet-4-5-20250929` failed in 1.76 s; `claude-sonnet-4-6` worked.
+
+## 9. webcrack
+
+**Prerequisites:** target JS bundle saved locally.
+
+1. `npx webcrack bundle.js -o out/`
+2. Search the output: `rg -n 'searchReservations|paymentOverview|PayoutHistory' out/`
+3. Use hits to find operation names/endpoints, then capture the live response
+   with a wire tool.
+
+**End state:** decompiled bundle tree.
+
+**Verified:** 6 bundles -> 1,255 files / 15,399,550 B; 78-275 files per bundle;
+50/50 sampled syntax checks OK; `searchReservations` 4 hits,
+`paymentOverview` 10, `PayoutHistory` 4, `hotel_account_id` 9,
+`dml/graphql` 6.
+
+## 10. Wakaru
+
+1. `wakaru bundle.js -o out/`
+2. Search the output with `rg`.
+
+**End state:** decompiled JS tree.
+
+**Verified:** 731 files / 6,412,421 B; 50/50 sampled syntax OK;
+`searchReservations` 3 hits, `paymentOverview` 9, `PayoutHistory` 3,
+`hotel_account_id` 5, `dml/graphql` 2.
+
+## 11. jsluice
+
+1. `jsluice urls bundle.js > urls.txt`
+2. Optional: `jsluice secrets bundle.js > secrets.txt`
+3. Filter the URL list for API paths/operations.
+
+**End state:** URL (and optionally secret) list.
+
+**Verified:** 618 URLs / 93,431 B; 0 secrets. It does not give GraphQL
+semantics or response shapes.
+
+## 12. mitmproxy2swagger
+
+**Prerequisites:** one or more HAR files covering the target traffic.
+
+1. Pass 1:
+
+   ```sh
+   uvx --from . mitmproxy2swagger -i capture.har -o openapi.yaml \
+     -p https://admin.example.com
+   ```
+
+2. Edit `x-path-templates` in `openapi.yaml` to un-ignore the paths you want.
+3. Pass 2: rerun the same command.
+4. Use the resulting REST paths/schemas; for GraphQL, use spectral's SDL.
+
+**End state:** OpenAPI YAML.
+
+**Verified:** merged bookings + payments + payouts HARs -> 7 paths, OpenAPI
+3.0.0, 44,170 B. `/dml/graphql.json` is modeled as one POST with generic
+`operationName` / `variables` / `query` objects; no per-operation schema.
+
+## Common happy-path rules
+
+1. Know the expected record count before capturing (UI count + `totalRecords`).
+2. Wait for the target operation to complete, not merely for `load`; use a
+   bounded poll/event wait, not a long unconditional sleep.
+3. Save the raw response body to a file; parse the documented JSON path.
+4. Verify raw count, unique count, and UI count; record the gap.
+5. Preserve business codes; redact `ses`, cookies, CSRF tokens, and API keys
+   before sharing.

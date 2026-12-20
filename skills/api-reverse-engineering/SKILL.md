@@ -27,6 +27,7 @@ listed below. Details for each tool live in `references/`.
 | Static JS/HAR analysis | **webcrack**, **Wakaru**, **jsluice**, **mitmproxy2swagger** | Bundle unpacking, URL/secret grep, HAR-to-OpenAPI. |
 
 Full comparison and observed timings: `references/tool-matrix.md`.
+Shortest verified route for every tool: `references/happy-paths.md`.
 
 ## The extraction loop
 
@@ -118,6 +119,7 @@ Full comparison and observed timings: `references/tool-matrix.md`.
 
 ## References
 
+- `references/happy-paths.md` - shortest verified path for each of the 12 tools.
 - `references/tool-matrix.md` - ranked comparison, timings, output sizes.
 - `references/chrome-devtools-mcp.md` - default CDP workflow and tool params.
 - `references/rever-browser.md` - Rever CLI and export client.
