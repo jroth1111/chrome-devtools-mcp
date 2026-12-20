@@ -14,7 +14,9 @@ projects (reverseloom, AutomatiQ, breakinggood). The default is Chrome DevTools
 MCP; switch tools only for the specific advantage listed below. Details for
 each tool live in `references/`; verbatim copies of the upstream
 skills/control docs are vendored under `upstream/` (index:
-`upstream/README.md`).
+`upstream/README.md`), and the effective upstream source is vendored under
+`upstream-code/` (index: `upstream-code/README.md`). Executable helpers that
+turn the rules into checks live in `scripts/` (index: `scripts/README.md`).
 
 ## Pick the tool
 
@@ -62,6 +64,31 @@ Shortest verified route for every tool: `references/happy-paths.md`.
   >500 rows -> write to disk; return only progress, counts, <=20-record sample,
   and paths. Prefer ready file > internal JSON/XHR (reuse session cookies) >
   embedded page state > rendered DOM.
+
+## Executable helpers (`scripts/`)
+
+Stdlib-only Python 3.10+; no API keys or third-party packages. Details and
+examples: `scripts/README.md`.
+
+| Script | Use |
+|---|---|
+| `redact.py` | Boundary-aware redaction: redacts `ses`, tokens, cookies, `code`; preserves `currencyCode`/`countryCode`/`propertyCountryCode`/`statusCode`. |
+| `extract_network.py` | Extract records from HAR, ghostwire JSON, mcp-chrome JSON, api-reverse-engineer JSONL, or raw body; reports `array_path`, counts, unique count, `totalRecords`; `--expect` fails on mismatch. |
+| `har_replay.py` | Replay a HAR on localhost with origin rewriting and GraphQL `operationName` routing; makes tools comparable after auth expires. |
+| `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured queries + responses; no LLM key. |
+
+Quick BDC baseline:
+
+```bash
+python3 scripts/extract_network.py baseline/bookings.har \
+  --operation searchReservations --expect 16 --redact --out /tmp/bookings.jsonl
+python3 scripts/extract_network.py baseline/payments_overview.har \
+  --operation paymentOverviewPropertyDetailsPayoutQuery --expect 30
+python3 scripts/extract_network.py baseline/payouts.har \
+  --operation PayoutHistoryByDateRange --expect 12
+python3 scripts/har_replay.py --har baseline/bookings.har --port 8765
+python3 scripts/graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
+```
 
 ## The extraction loop
 
@@ -124,7 +151,7 @@ Shortest verified route for every tool: `references/happy-paths.md`.
 - **api-reverse-engineer:** its default redaction list matches any key
   containing `code`, corrupting `currencyCode` (32×), `countryCode` (25×), and
   `propertyCountryCode` (1×) on Booking.com, while leaving the `ses` query token
-  unredacted. Fix the config before production use.
+  unredacted. Fix the config before production use, or use `scripts/redact.py`.
 - **mcp-chrome:** pass `needResponseBody: true`; the server records
   `backend: "debugger"` automatically. The URL pattern must be valid
   (`http://localhost:...`, not `http://www.127.0.0.1:...`). Filter the returned
@@ -138,7 +165,8 @@ Shortest verified route for every tool: `references/happy-paths.md`.
   captures, not clean records; filter `network` to GraphQL and parse `body`.
 - **spectral:** GraphQL SDL is deterministic (~0.9 s); OpenAPI uses an LLM
   (~13.6 s). It produces schema, not rows. The default
-  `claude-sonnet-4-5-20250929` was retired; set a current model.
+  `claude-sonnet-4-5-20250929` was retired; set a current model. For a
+  no-key stdlib fallback use `scripts/graphql_sdl.py`.
 - **Browser.RE Toolkit:** `SiteSnapshotter` is ~0.1 s, but `endpoints.json`
   collapses every GraphQL operation to `/dml/graphql.json`. TypeScript SDK and
   mock-server zip generation require `pwsh`; both failed without it.
@@ -179,4 +207,6 @@ Shortest verified route for every tool: `references/happy-paths.md`.
 - `references/automatiq.md` - MCP recorder, session artifacts, vision config.
 - `references/breakinggood.md` - capture-only JSON, rebuild, repo scan, MCP.
 - `references/primitives.md` - webcrack, Wakaru, jsluice, mitmproxy2swagger.
+- `scripts/README.md` - executable helpers: redaction, extraction, HAR replay, GraphQL SDL.
 - `upstream/README.md` - vendored upstream skills/control docs + provenance.
+- `upstream-code/README.md` - vendored upstream source trees + provenance.

@@ -7,7 +7,10 @@ provenance is recorded here so the originals can be re-synced.
 
 The distilled, English, BDC-verified versions live one level up in
 `references/`; these files are the upstream source material for agents that
-need exact commands, schemas, or the original methodology.
+need exact commands, schemas, or the original methodology. Selected upstream
+ source code is vendored in `../upstream-code/` (index:
+ `../upstream-code/README.md`), and the stdlib executable helpers distilled from
+ these projects live in `../scripts/` (index: `../scripts/README.md`).
 
 | Project | Source commit / snapshot | Copied files | Why effective |
 |---|---|---|---|
