@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>API Reverse Engineer</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      width: 360px;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+    }
+
+    .header {
+      padding: 14px 16px 10px;
+      border-bottom: 1px solid #1e293b;
+    }
+
+    .header h1 {
+      font-size: 13px;
+      font-weight: 700;
+      color: #94a3b8;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+
+    .header .subtitle {
+      font-size: 11px;
+      color: #475569;
+      margin-top: 2px;
+    }
+
+    .stats {
+      display: flex;
+      gap: 12px;
+      padding: 10px 16px;
+      background: #0f172a;
+    }
+
+    .stat {
+      flex: 1;
+      text-align: center;
+      background: #1e293b;
+      border-radius: 8px;
+      padding: 8px 4px;
+    }
+
+    .stat-value {
+      font-size: 22px;
+      font-weight: 700;
+      color: #22c55e;
+      line-height: 1;
+    }
+
+    .stat-label {
+      font-size: 10px;
+      color: #64748b;
+      margin-top: 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .section {
+      padding: 10px 16px 0;
+    }
+
+    .section label {
+      font-size: 11px;
+      color: #64748b;
+      display: block;
+      margin-bottom: 4px;
+    }
+
+    .filter-input,
+    .preset-select,
+    .textarea {
+      width: 100%;
+      padding: 7px 10px;
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 6px;
+      color: #e2e8f0;
+      font-size: 12px;
+      outline: none;
+      font-family: inherit;
+    }
+
+    .textarea {
+      font-family: 'Courier New', monospace;
+      resize: vertical;
+      min-height: 56px;
+      line-height: 1.4;
+    }
+
+    .filter-input:focus,
+    .preset-select:focus,
+    .textarea:focus {
+      border-color: #22c55e;
+    }
+
+    .filter-input::placeholder,
+    .textarea::placeholder {
+      color: #475569;
+    }
+
+    .mode-row {
+      display: flex;
+      gap: 14px;
+      margin-top: 6px;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+
+    .mode-row label {
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: #94a3b8;
+      margin-bottom: 0;
+    }
+
+    .mode-row input[type="radio"] {
+      accent-color: #22c55e;
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      margin-top: 4px;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+
+    .toggle-row input[type="checkbox"] {
+      accent-color: #22c55e;
+      margin-top: 2px;
+    }
+
+    .toggle-row .hint {
+      color: #64748b;
+      font-size: 10px;
+      margin-top: 2px;
+      line-height: 1.35;
+    }
+
+    .toggle-row.warning .hint {
+      color: #f87171;
+    }
+
+    .actions {
+      display: flex;
+      gap: 8px;
+      padding: 10px 16px;
+    }
+
+    button {
+      flex: 1;
+      padding: 9px 12px;
+      border: none;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+
+    button:hover { opacity: 0.85; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    #btnRecord {
+      background: #22c55e;
+      color: #fff;
+    }
+
+    #btnRecord.recording {
+      background: #ef4444;
+    }
+
+    #btnPause {
+      background: #f59e0b;
+      color: #fff;
+    }
+
+    #btnDownload {
+      background: #3b82f6;
+      color: #fff;
+    }
+
+    #btnClear {
+      background: #334155;
+      color: #94a3b8;
+      flex: 0 0 auto;
+      padding: 9px 10px;
+    }
+
+    #btnDownloadCookies {
+      background: #1e293b;
+      color: #cbd5e1;
+      width: 100%;
+    }
+
+    .preview {
+      padding: 0 16px 10px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+
+    .preview-title {
+      font-size: 10px;
+      color: #475569;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 6px;
+    }
+
+    .endpoint {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 0;
+      border-bottom: 1px solid #1e293b;
+      font-size: 11px;
+    }
+
+    .endpoint:last-child { border-bottom: none; }
+
+    .method {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 5px;
+      border-radius: 4px;
+      min-width: 36px;
+      text-align: center;
+    }
+
+    .method.GET { background: #1d4ed8; color: #bfdbfe; }
+    .method.POST { background: #15803d; color: #bbf7d0; }
+    .method.PUT, .method.PATCH { background: #b45309; color: #fde68a; }
+    .method.DELETE { background: #b91c1c; color: #fecaca; }
+
+    .endpoint-url {
+      flex: 1;
+      color: #94a3b8;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: 'Courier New', monospace;
+      font-size: 10px;
+    }
+
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #22c55e;
+      flex-shrink: 0;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 16px;
+      color: #475569;
+      font-size: 12px;
+    }
+
+    .recording-indicator {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 16px;
+      background: #1a1a1a;
+      border-top: 1px solid #1e293b;
+      font-size: 11px;
+      color: #ef4444;
+    }
+
+    .recording-indicator.active {
+      display: flex;
+    }
+
+    .pulse {
+      width: 7px;
+      height: 7px;
+      background: #ef4444;
+      border-radius: 50%;
+      animation: pulse 1s infinite;
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>🔬 API Reverse Engineer</h1>
+    <div class="subtitle" data-i18n="popupSubtitle">Capture requests on any site</div>
+  </div>
+
+  <div class="stats">
+    <div class="stat">
+      <div class="stat-value" id="totalCount">0</div>
+      <div class="stat-label" data-i18n="statRequests">Requests</div>
+    </div>
+    <div class="stat">
+      <div class="stat-value" id="uniqueCount">0</div>
+      <div class="stat-label" data-i18n="statUnique">Unique</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <label for="presetSelect" data-i18n="presetLabel">Preset</label>
+    <select id="presetSelect" class="preset-select">
+      <option value="generic">[Generic]</option>
+      <option value="linkedin-voyager">[LinkedIn]</option>
+      <option value="graphql">[GraphQL]</option>
+      <option value="json-api">[JSON API]</option>
+    </select>
+  </div>
+
+  <div class="section">
+    <label for="filterInput" data-i18n="filterLabel">Additional URL filter (optional)</label>
+    <textarea
+      id="filterInput"
+      class="textarea"
+      rows="3"
+      data-i18n-placeholder="filterPlaceholder"
+      placeholder="The preset already filters. Add extra filters here, one per line (/regex/i, *glob*, or substring)."
+    ></textarea>
+    <div class="mode-row">
+      <label><input type="radio" name="filterMode" value="AND" /> AND</label>
+      <label><input type="radio" name="filterMode" value="OR" checked /> OR</label>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="toggle-row" id="redactRow">
+      <input type="checkbox" id="redactToggle" checked />
+      <div>
+        <label for="redactToggle" style="display:inline; margin:0; color:#e2e8f0; font-size:12px;">
+          <span data-i18n="redactLabel">Redact secrets</span> <span style="color:#64748b; font-weight:400;" data-i18n="redactRecommended">(recommended)</span>
+        </label>
+        <div class="hint" id="redactHint">Cookies, CSRF, and common fields are redacted before saving.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="btnRecord">▶ Start</button>
+    <button id="btnPause" style="display:none">⏸ Pause</button>
+    <button id="btnDownload" disabled data-i18n="btnDownload">⬇ Download</button>
+    <button id="btnClear" data-i18n-title="btnClearTitle" title="Clear">🗑</button>
+  </div>
+
+  <div class="section">
+    <button id="btnDownloadCookies" type="button" data-i18n="btnDownloadCookies">⬇ Download site cookies</button>
+    <div class="hint" id="cookiesHint" data-i18n="cookiesHintDefault">Downloads a .json with the site's auth cookies (incl. httpOnly like li_at) + the Cookie header ready for replay. Never saved in the capture.</div>
+  </div>
+
+  <div class="recording-indicator" id="recordingIndicator">
+    <div class="pulse"></div>
+    <span data-i18n="recordingIndicator">Recording...</span>
+  </div>
+
+  <div class="preview" id="preview">
+    <div class="preview-title" data-i18n="endpointsCapturedTitle">Captured endpoints</div>
+    <div id="endpointList">
+      <div class="empty-state" data-i18n="emptyState">Press Start and use the site normally</div>
+    </div>
+  </div>
+
+  <!-- Single source of truth for presets + filter parser. Loaded before
+       popup.js so window.CaptureConfig is available. -->
+  <script src="src/capture-config.js"></script>
+  <script src="src/popup.js"></script>
+</body>
+</html>
