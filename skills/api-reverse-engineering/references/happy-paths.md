@@ -5,15 +5,17 @@ target artifact, assuming auth/setup is already done and no error occurs. It is
 not a troubleshooting guide; traps stay in the per-tool references and in
 `tool-matrix.md`.
 
-Scope: the 12 projects dogfooded on Booking.com admin on 2026-12-19 — eight
-integrated tools plus four static primitives. "Verified" means the step was run
-against that app (or its HAR replay) during the dogfood; documented-only steps
-are marked. Upstream source skills/control docs are vendored in
+Scope: the 15 top projects surveyed on Booking.com admin on 2026-12-19 — eight
+integrated tools plus four static primitives dogfooded (12), plus three
+source-verified top projects (reverseloom, AutomatiQ, breakinggood). "Verified"
+means the step was run against that app (or its HAR replay) during the dogfood;
+source-verified entries were checked against upstream source/README but not run
+on Booking.com. Upstream source skills/control docs are vendored in
 `../upstream/` (index: `../upstream/README.md`).
 
 ## Quick table
 
-| Tool | Happy path in one line | End state | Dogfood evidence |
+| Tool | Happy path in one line | End state | Evidence |
 |---|---|---|---|
 | **chrome-devtools-mcp** | normal-mode MCP -> `navigate_page` -> `wait_for` -> `list_network_requests` -> `get_network_request(responseFilePath)` -> parse | exact response body + normalized rows | 16 reservations / 9 properties from 11,938 B; 30 payoutDetails; 12 payout months; 3 pages in 26.50 s |
 | **rever-browser** | sign in once -> `revb run script.mjs` -> `browser_navigate` -> `list_requests` -> `get_request` -> optional `export_har` / `export_client` | body + HAR + Python clients | 16 / 30 / 12 records; HAR 287,579 B; 3 clients; 19.09 s and 33.45 s incl. fixed sleeps |
@@ -27,6 +29,9 @@ are marked. Upstream source skills/control docs are vendored in
 | **Wakaru** | `wakaru bundle.js -o out/` -> `rg` operation names | decompiled JS tree | 731 files / 6.4 MB; `searchReservations` x3 |
 | **jsluice** | `jsluice urls bundle.js > urls.txt` | URL list | 618 URLs / 93,431 B; 0 secrets |
 | **mitmproxy2swagger** | pass 1 HAR -> edit `x-path-templates` -> pass 2 | OpenAPI YAML | 7 paths / 44,170 B; OpenAPI 3.0.0 |
+| **reverseloom** | `pip install -e .` -> `python -m reverseloom --web` -> configure model -> chat URL/task; agent loads `web-crawl` or `deep-reverse` | data file / crawler / verified client | source-verified only (`2ef5959`) |
+| **AutomatiQ** | `pip install automatiq` -> MCP `start_recording(url)` -> browse -> close/`stop_recording` -> `wait_for_completion` -> read `readme_path` | session dump + agent script | source-verified only (`af16de4`) |
+| **breakinggood** | `npx breakinggood <url> --capture-only` (data) or `npx breakinggood <url>` (rebuild); MCP `capture_site` | `.breakinggood/capture.json` + screenshots / React + mock | source-verified only (`5bcc239`) |
 
 ## 1. chrome-devtools-mcp (default)
 
@@ -305,6 +310,67 @@ semantics or response shapes.
 3.0.0, 44,170 B. `/dml/graphql.json` is modeled as one POST with generic
 `operationName` / `variables` / `query` objects; no per-operation schema.
 
+## 13. reverseloom (source-verified)
+
+**Prerequisites:** Chromium-based browser installed; Python >=3.10; model with
+image input + streaming; `.env` or Settings -> Model.
+
+1. `pip install -e .`; `python -m reverseloom --web` (or desktop) ->
+   `http://127.0.0.1:8973`.
+2. Configure `MODEL_PROTOCOL` (`openai/chat` | `anthropic` | `openai/responses`),
+   `BASE_URL`, `OPENAI_API_KEY`, `MODEL`.
+3. Ask for the data/protocol task. `web-crawl` picks ready file > internal
+   JSON/XHR > embedded state > DOM; >30k chars or >500 rows goes to disk and
+   returns progress, counts, <=20-row sample, paths. `deep-reverse` uses
+   `search_in_network_payloads` -> `inspect_network_request` ->
+   `set_line_breakpoint`/`evaluate_in_call_frame` -> static rewrite or sandbox
+   -> 5/5 cold-start replays -> `deliver_artifact`.
+
+**End state:** data file, resumable crawler, or browser-independent client.
+
+**Verified:** source only (`KuiChi-x/reverseloom` `2ef5959`); not run on BDC.
+
+## 14. AutomatiQ (source-verified)
+
+**Prerequisites:** Python 3.11+, `pip install automatiq`, MCP client with
+`{"mcpServers":{"automatiq":{"command":"automatiq"}}}`; optional vision key in
+`~/.automatiq/config.toml`.
+
+1. `start_recording(url, session_name?, proxy?, include_video?)` -> immediate
+   `session_id`; visible Brave opens.
+2. Browse the target manually; close the last window or `stop_recording(id)`.
+3. Poll `wait_for_completion(id)` until terminal.
+4. Read `readme_path` first; consume `SUMMARY.json`, `timeline.json`,
+   `requests/`, `websockets/`, clips under `./automatiq_sessions/<session>/`.
+5. Write the script from that ground truth. `annotate_user_interactions` adds
+   vision annotations later; `get_status` checks state.
+
+**End state:** compiled session dump + automation script.
+
+**Verified:** source only (`StoneSteel27/AutomatiQ` `af16de4`); recordings are
+unredacted (cookies/credentials/passwords) — never commit them.
+
+## 15. breakinggood (source-verified)
+
+**Prerequisites:** Node >=20; installed Chrome/Edge (or `npx playwright install
+chromium` / `BREAKINGGOOD_BROWSER`); model key only for full rebuild.
+
+1. **Capture only (no AI):** `npx breakinggood <url> --capture-only` ->
+   `.breakinggood/capture.json` + desktop/mobile JPGs. Parse `requests[]`
+   (`method, url, path, status, contentType, body?`; JSON body truncated 6k).
+2. **Full rebuild:** `npx breakinggood <url> -d ./clone --no-open` -> generated
+   React/Vite project + mock server; `npm install` and dev servers (app 5173,
+   mock API 8787).
+3. **Repo mode:** `npx breakinggood <repo-url> --scan-only` (or full run;
+   `--no-ai`, `--no-services`).
+4. **MCP:** `npx -y breakinggood mcp` -> `capture_site`, `scan_repo`,
+   `clone_and_prepare`.
+
+**End state:** capture JSON + screenshots, rebuilt site, or prepared repo.
+
+**Verified:** source only (`eklavya2201/breakinggood` `5bcc239`); bot challenges
+(403/503/Cloudflare) abort capture; repo mode runs untrusted code after scan.
+
 ## Common happy-path rules
 
 1. Know the expected record count before capturing (UI count + `totalRecords`).
@@ -314,3 +380,5 @@ semantics or response shapes.
 4. Verify raw count, unique count, and UI count; record the gap.
 5. Preserve business codes; redact `ses`, cookies, CSRF tokens, and API keys
    before sharing.
+6. Route by size: >30,000 chars or >500 rows -> write to disk; return only
+   progress, counts, <=20-record sample, and paths (reverseloom `web-crawl`).

@@ -24,6 +24,14 @@ Baseline targets used for every run:
 | **jsluice** | Static JS URL/secret extractor | 618 URLs / 93 KB | 0 secrets | URL list | Endpoint hunting | No GraphQL semantics |
 | **mitmproxy2swagger** | HAR -> OpenAPI converter | 7 paths; 44,170 B; OpenAPI 3.0.0 | Merged into same doc | YAML | Quick REST surface from HAR | Generic GraphQL POST model; no operation schema |
 
+## Source-verified only (not dogfooded)
+
+| Tool | Mechanism | Best for | Happy path |
+|---|---|---|---|
+| **reverseloom** | Local LLM agent (graphloom + patchright/CDP); built-in `web-crawl`/`deep-reverse` skills | Data extraction + browser-independent crawler generation | `pip install -e .` -> `python -m reverseloom --web` -> chat URL/task |
+| **AutomatiQ** | MCP stdio + visible Brave + CDP recorder + optional vision | Ground-truth session dump for writing scripts | `start_recording` -> browse -> `wait_for_completion` -> read `readme_path` |
+| **breakinggood** | Node CLI/MCP + Playwright; no-AI capture or LLM rebuild | Fast capture JSON or page-to-React clone | `npx breakinggood <url> --capture-only` / `npx -y breakinggood mcp` `capture_site` |
+
 ## Selection heuristics
 
 1. **Need exact response bodies and repeatable automation:** chrome-devtools-mcp.

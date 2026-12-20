@@ -8,10 +8,12 @@ description: Reverse-engineer a live web app's API and extract exact records (Gr
 **Goal:** obtain the exact wire payloads, normalize the records, and prove the
 record count. Do not scrape rendered DOM when the app already fetches JSON.
 
-This skill is the control layer distilled from eight dogfooded tools. The
-default is Chrome DevTools MCP; switch tools only for the specific advantage
-listed below. Details for each tool live in `references/`; verbatim copies of
-the upstream skills/control docs are vendored under `upstream/` (index:
+This skill is the control layer distilled from 12 dogfooded projects (eight
+integrated tools + four static primitives) and three source-verified top
+projects (reverseloom, AutomatiQ, breakinggood). The default is Chrome DevTools
+MCP; switch tools only for the specific advantage listed below. Details for
+each tool live in `references/`; verbatim copies of the upstream
+skills/control docs are vendored under `upstream/` (index:
 `upstream/README.md`).
 
 ## Pick the tool
@@ -26,6 +28,9 @@ the upstream skills/control docs are vendored under `upstream/` (index:
 | Runtime + hooks + scripts + network in one dump | **ghostwire** | One attach, ~8 s, 14 MB unfiltered forensic JSON. |
 | Infer GraphQL SDL or OpenAPI docs from traces | **spectral** | Deterministic SDL; LLM-assisted OpenAPI. Not a row extractor. |
 | Fast page/site inventory (forms, storage, endpoints, modules) | **Browser.RE Toolkit** | ~0.1 s broad snapshot; collapses GraphQL to one endpoint. |
+| Data extraction agent that also writes a browser-independent crawler | **reverseloom** (source-verified) | Built-in `web-crawl` (source priority, disk discipline) and `deep-reverse` (breakpoints, sandbox, 5/5 replay). |
+| User-guided recording; session ground truth without writing capture code | **AutomatiQ** (source-verified) | Visible Brave + CDP recorder; MCP start/stop/poll; README + timeline + requests + video. |
+| Fast no-AI site capture JSON or page-to-React rebuild | **breakinggood** (source-verified) | `--capture-only` writes `.breakinggood/capture.json`; full mode rebuilds site + mock API. |
 | Static JS/HAR analysis | **webcrack**, **Wakaru**, **jsluice**, **mitmproxy2swagger** | Bundle unpacking, URL/secret grep, HAR-to-OpenAPI. |
 
 Full comparison and observed timings: `references/tool-matrix.md`.
@@ -53,6 +58,10 @@ Shortest verified route for every tool: `references/happy-paths.md`.
 - **Separate auth acquisition from token state.** Generate an
   `acquire_token()`/`refresh_token()` script; persist headers/expiry in
   `token.json`; refresh only when needed.
+- **Route by size and source (reverseloom `web-crawl`).** >30,000 chars or
+  >500 rows -> write to disk; return only progress, counts, <=20-record sample,
+  and paths. Prefer ready file > internal JSON/XHR (reuse session cookies) >
+  embedded page state > rendered DOM.
 
 ## The extraction loop
 
@@ -139,12 +148,23 @@ Shortest verified route for every tool: `references/happy-paths.md`.
 - **API reverse engineering extension:** `api-reverse-engineer` is a Chrome MV3
   extension. Its `preset: graphql` filters to `/graphql` in the URL. Capture
   rows are JSONL with `request`, `response`, `duration_ms`.
+- **reverseloom (source-verified):** no one-shot CLI; it is an LLM agent UI.
+  Model must support image input + streaming; `run_shell` executes arbitrary
+  commands; stock Chrome emits no native binding trace (needs kc-browser).
+- **AutomatiQ (source-verified):** recordings are unredacted — cookies,
+  credentials, and typed passwords stored verbatim; never commit/share session
+  folders. First run may wait ~1 min for Brave download; vision key lives in
+  `~/.automatiq/config.toml`; `include_video=false` speeds capture.
+- **breakinggood (source-verified):** `--capture-only` needs no AI key;
+  `capture.json` request bodies truncate at 6,000 chars (MCP `capture_site` HTML
+  at 20,000); 403/503/Cloudflare challenges abort; repo mode executes untrusted
+  code after a heuristic scan.
 - **Auth/redaction:** never leak `ses` or cookie values. `export_client` and
   `scan_secrets` mask secrets; `get_request` may return raw headers.
 
 ## References
 
-- `references/happy-paths.md` - shortest verified path for each of the 12 tools.
+- `references/happy-paths.md` - shortest verified path for each of the 15 tools.
 - `references/tool-matrix.md` - ranked comparison, timings, output sizes.
 - `references/chrome-devtools-mcp.md` - default CDP workflow and tool params.
 - `references/rever-browser.md` - Rever CLI and export client.
@@ -155,5 +175,8 @@ Shortest verified route for every tool: `references/happy-paths.md`.
 - `references/ghostwire.md` - attach, network filtering, hook captures.
 - `references/spectral.md` - SDL/OpenAPI generation and model setup.
 - `references/browser-re-toolkit.md` - snapshot, report, export failures.
+- `references/reverseloom.md` - agent UI, built-in skills, 5/5 replay contract.
+- `references/automatiq.md` - MCP recorder, session artifacts, vision config.
+- `references/breakinggood.md` - capture-only JSON, rebuild, repo scan, MCP.
 - `references/primitives.md` - webcrack, Wakaru, jsluice, mitmproxy2swagger.
 - `upstream/README.md` - vendored upstream skills/control docs + provenance.
