@@ -17,7 +17,9 @@ record count. Do not scrape rendered DOM when the app already fetches JSON.
 report what is still open. A successful capture only proves what you asked for.
 Give it exports and earlier downloads too (JSON, CSV): it finds IDs that one
 dataset has and another lacks, on any site. Read `references/coverage.md`; use
-`crawl --discover` to find pages that nobody told you about.
+`crawl --discover` to find pages that nobody told you about. Before the crawl,
+write down what should exist according to other sources (`--expected`). Data
+marked `not_checked` has nothing that confirms it: say so, do not call it complete.
 
 **Ready to use:** chrome-devtools-mcp (default) and `scripts/cdp_toolkit.py`.
 Together they cover sign-in, capture, export and a checked client; see
@@ -77,7 +79,7 @@ With the server flag `--sharedBrowser`:
 
 | Situation | Use | Why |
 |---|---|---|
-| Find pages, calls and rows that a capture missed | **scripts/cdp_toolkit.py** `coverage`, `crawl --discover` | Compares the site's own links, code and totals with what you got, and the IDs in any JSON or CSV files with each other. |
+| Find pages, calls and rows that a capture missed | **scripts/cdp_toolkit.py** `coverage`, `crawl --discover` | Compares the site's own links, code and totals with what you got, and the IDs in any JSON or CSV files with each other; also with an expected list and the previous run. |
 | Combined capture + source search + hook + snapshot + client export + auth/sweep/crawl/verify/diff/conformance, stdlib only | **scripts/cdp_toolkit.py** | One CLI/MCP server; no extension or eight-tool install; steals the best mechanism from each tool. |
 | Clean wire capture; exact response bodies; scriptable extraction | **chrome-devtools-mcp** (default) | Direct CDP, no redaction, `get_network_request` saves exact body. |
 | Passive, compact GraphQL JSONL while you click the app | **api-reverse-engineer** | MAIN-world fetch/XHR hook; drops static noise; fix its redaction first. |
@@ -115,7 +117,7 @@ python3 scripts/cdp_toolkit.py capture <url> /tmp/capture --cdp http://127.0.0.1
 python3 scripts/cdp_toolkit.py sweep <url> /tmp/sweep --cdp http://127.0.0.1:9222 \
   --step-js "window.__next()" --operation GetPage --id-field id --expected-total 5
 python3 scripts/cdp_toolkit.py crawl <url1> <url2> /tmp/crawl --cdp http://127.0.0.1:9222
-python3 scripts/cdp_toolkit.py crawl <url> /tmp/crawl --cdp http://127.0.0.1:9222 --discover 3 --max-pages 40
+python3 scripts/cdp_toolkit.py crawl <url> /tmp/crawl --cdp http://127.0.0.1:9222 --discover 3 --max-pages 40 --expected expected.json
 python3 scripts/cdp_toolkit.py coverage /tmp/crawl /tmp/sweep --focus 'payout|invoice'
 python3 scripts/cdp_toolkit.py coverage /tmp/crawl ~/exports --rules ~/exports/rules.json --out /tmp/coverage.json
 python3 scripts/cdp_toolkit.py verify /tmp/capture
@@ -189,9 +191,10 @@ examples: `scripts/README.md`.
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured queries + responses; no LLM key. |
 | `capture_tools.py` | Manifest hashing/verification, capture diffing, and strict replay conformance (JSON/GraphQL, including mutations); used by `cdp_toolkit.py`. |
 | `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export and live check, redaction, storage-state auth, WebSocket/SSE, sweep, resumable crawl with discovery, coverage, verify/diff/conformance; CLI + MCP server (16 tools). |
-| `capture_coverage.py` | Lists what captures did not get: pages, calls, rows and IDs; used by `cdp_toolkit.py`. See `references/coverage.md`. |
-| `id_links.py` | Matches IDs between datasets by value, for any site; used by `capture_coverage.py`. |
-| `test_capture_coverage.py`, `test_id_links.py` | Tests for the two files above, on made-up data. |
+| `capture_coverage.py` | Lists what captures did not get: pages, calls, rows and IDs, and which data nothing confirms; used by `cdp_toolkit.py`. See `references/coverage.md`. |
+| `id_links.py` | Matches IDs between datasets by value, for any site, and tests whether missing rows would be noticed; used by `capture_coverage.py`. |
+| `known_before.py` | Compares with an expected list and with the previous run; used by `capture_coverage.py`. |
+| `test_capture_coverage.py`, `test_id_links.py` | Tests for the three files above, on made-up data. |
 | `test_cdp_toolkit.py` | End-to-end headless-Chrome tests for `cdp_toolkit.py`, including negative cases. |
 
 Quick BDC baseline:

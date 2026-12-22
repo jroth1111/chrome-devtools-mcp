@@ -153,8 +153,8 @@ checked = cdp_toolkit.verify_client("/tmp/client")   # read-only calls
 
 - `capture_page(url, out_dir, cdp_url?, wait_ms?, headless?, save_sources?, storage_state?, save_storage_state?, extra_headers?, wait_for_operation?, wait_for_operation_timeout?, expected?, navigate?, action_js?)`
 - `sweep_capture(url, out_dir, step_js, operation?, id_field?, max_pages?, expected_total?, cdp_url?, headless?, wait_ms?, storage_state?, wait_for_operation?)`
-- `crawl_urls(urls, out_dir, cdp_url?, headless?, wait_ms?, storage_state?, resume?, wait_for_operation?, discover?, max_pages?, focus?, skip?)`
-- `coverage(paths, focus?, skip?, rules?, out?, limit?)`
+- `crawl_urls(urls, out_dir, cdp_url?, headless?, wait_ms?, storage_state?, resume?, wait_for_operation?, discover?, max_pages?, focus?, skip?, expected?)`
+- `coverage(paths, focus?, skip?, rules?, expected?, previous?, removal_test?, out?, limit?)`
 - `verify_capture(capture_dir)`
 - `diff_captures(baseline_path, current_path)`
 - `replay_conformance(har_path, site?, operation?, expected?)`
@@ -270,8 +270,8 @@ proves:
 - crawl: two URLs complete; rerun skips both; unreachable URL records an
   error and fails the run
 - sign-in landing: a page that ends on a sign-in form fails the capture
-- discovery and coverage: `test_capture_coverage.py`, 12/12; comparing IDs:
-  `test_id_links.py`, 21/21
+- discovery and coverage: `test_capture_coverage.py`, 17/17; comparing IDs:
+  `test_id_links.py`, 27/27
 - MCP `initialize` / `tools/list` / `tools/call` including `capture_page`,
   `sweep_capture`, `crawl_urls`, `verify_capture`, `diff_captures`,
   `replay_conformance`, and unknown-tool error

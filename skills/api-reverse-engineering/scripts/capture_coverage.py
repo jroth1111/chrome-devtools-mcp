@@ -11,11 +11,15 @@ other and keeps every difference as an open item:
 - scope: accounts/properties/... listed by the site vs the ones queried;
 - datasets: IDs that one response, export or statement has and a matching one
   lacks (id_links.py), also in plain JSON and CSV files;
+- what was known before: an expected list and the last report (known_before.py);
 - pages that landed on a sign-in page, requests that never finished, answers
   that were empty, controls nobody opened, scripts that never loaded.
 
 Things whose name suggests an action are held back: listed, never opened, and
 they keep the result from being clean until someone decides about them.
+
+Then it asks of every dataset: would a missing row have shown? If nothing vouches
+for the rows, or rows removed as a test go unnoticed, the result is "not_checked".
 
 It never reports "complete": the best result is "no_known_gaps", next to the
 blind spots that captures cannot show. Standard library only, no network.
@@ -31,6 +35,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import id_links
+import known_before
 
 SCHEMA = "cdp-toolkit-coverage/1"
 _ASSET = re.compile(r"\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|mp4|webm|wasm)$", re.I)
@@ -242,6 +247,9 @@ def build_coverage(
     focus: str | None = None,
     skip: str | Path | dict[str, str] | None = None,
     rules: str | Path | dict[str, Any] | None = None,
+    expected: str | Path | list[Any] | dict[str, Any] | None = None,
+    previous: str | Path | dict[str, Any] | None = None,
+    removal_test: bool = True,
 ) -> dict[str, Any]:
     """Compare what the captures mention with what they contain, and all data with each other.
 
@@ -252,6 +260,10 @@ def build_coverage(
     focus limits which names count as open (a case-insensitive regex); the
     rest are counted as out of focus, never dropped silently. skip maps a
     regex to the reason it does not matter; a reason is required.
+
+    expected lists what should be there according to another source; the list
+    that a crawl kept in its directory always counts too. previous is an earlier
+    report: what it had and this run lacks is open. See known_before.
     """
     wanted = re.compile(focus, re.I) if focus else None
     reasons: Any = json.loads(Path(skip).read_text(encoding="utf-8")) if isinstance(skip, (str, Path)) else skip or {}
@@ -264,9 +276,14 @@ def build_coverage(
     given = id_links.check_rules(json.loads(Path(rules).read_text(encoding="utf-8")) if isinstance(rules, (str, Path)) else rules)
 
     paths = [Path(item) for item in paths]
+    wish, wish_changes = known_before.frozen_expected(paths), []
+    if expected is not None:
+        wish, wish_changes = known_before.join_expected(wish, known_before.load_expected(expected))
+    before = known_before.load_previous(previous) if previous is not None else {}
+
     captures = find_captures(paths)
     links = id_links.IdLinks()
-    own = [path for path, _url in captures] + [Path(item) for item in (skip, rules) if isinstance(item, (str, Path))]
+    own = [path for path, _url in captures] + [Path(item) for item in (skip, rules, expected, previous) if isinstance(item, (str, Path))]
     for path in paths:
         links.add_files(path, own)
     if not captures and not links.files:
@@ -276,6 +293,8 @@ def build_coverage(
     literals: dict[str, set[str]] = defaultdict(set)
     page_only: set[str] = set()
     rows: dict[tuple[str, str, str], _Rows] = {}
+    received: dict[str, dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
+    source_of: dict[str, str] = {}
     universes: dict[tuple[str, str], set[str]] = defaultdict(set)
     arguments: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
     embedded_fields: dict[str, set[str]] = defaultdict(set)
@@ -343,7 +362,7 @@ def build_coverage(
                         if not part.get("data"):
                             continue
                     call["good"] += 1
-                    links.add_response(name, part)
+                    source_of[name] = links.add_response(name, part)
                     for arg, value in _scalars(args):
                         if _ID_KEY.search(arg) and isinstance(value, (str, int)) and len(str(value)) >= 4:
                             arguments[key][arg].add(str(value))
@@ -361,6 +380,8 @@ def build_coverage(
                             universes[(name, f"{node_path}.{list_key}".lstrip("."))] |= {i for i in ids if i[0] != "#" and len(i) >= 4}
                         if "[]" in node_path or not arrays:
                             continue
+                        for list_key, value in objects.items():
+                            received[name][f"{node_path}.{list_key}".lstrip(".")] |= {_row_id(row) for row in value}
                         # Keep every list here: on a short last page the longest one may be another list.
                         more = _more_flag(node)
                         for list_key, value in arrays.items():
@@ -414,7 +435,7 @@ def build_coverage(
 
     items: list[dict[str, Any]] = []
 
-    def add(kind: str, name: str, status: str, why: str = "", next_step: str = "", closed: bool = False, reason: str | None = None, **extra: Any) -> None:
+    def add(kind: str, name: str, status: str, why: str = "", next_step: str = "", closed: bool = False, reason: str | None = None, **extra: Any) -> str:
         item: dict[str, Any] = {"kind": kind, "name": name, "status": status}
         if why:
             item["why"] = why
@@ -428,12 +449,13 @@ def build_coverage(
         elif closed:
             state = "held_back"
         else:
-            state = "open"
+            state = "not_checked" if status == "not_checked" else "open"
             if next_step:
                 item["next"] = next_step
         item["state"] = state
         item.update({k: v for k, v in extra.items() if v and k != "about"})
         items.append(item)
+        return state
 
     # Pages: a path is a page when a page or link shows it is one.
     shared = Counter(key for page in pages for key in page["calls"])
@@ -544,13 +566,84 @@ def build_coverage(
         )
 
     # Datasets that should agree, whatever they call their IDs.
-    for gap in links.compare(given):
+    gaps = links.compare(given)
+    for gap in gaps:
         gap = dict(gap)
         add("datasets", gap.pop("name"), gap.pop("status"), gap.pop("why"), gap.pop("next"), about=" ".join([*gap.get("in", ()), *gap.get("not_in", ())]), **gap)
     for place, broken in sorted(links.unreadable.items()):
         add("files", place, "unreadable", f"{len(broken)} empty or broken file{'s' if len(broken) > 1 else ''}, so this data was not compared", "get them again", files=broken)
     for place in links.empty:
         add("files", place, "empty", "its files hold no values", "check the filter or the sign-in that produced them")
+
+    # What this run has, by name: to compare with what was known before.
+    main = {name: max(by_path, key=lambda path: (len(by_path[path]), path)) for name, by_path in received.items()}
+    seen: known_before.Seen = {f"page:{page['asked']}": {} for page in pages if page["status"] == "opened"}
+    for (kind, name), call in calls.items():
+        if call["good"]:
+            # An answer without any list has no number of rows; one with only empty lists has 0.
+            count = len(received[name][main[name]]) if name in main else 0 if call["lists"] and not call["data"] else None
+            seen[f"{kind}:{name}"] = {"rows": count, "fields": links.fields(source_of[name])}
+    for source in links.from_files:
+        seen[f"datasets:{source}"] = {"rows": links.size(source), "fields": links.fields(source)}
+    for source, count in links.without_ids.items():
+        seen[f"datasets:{source}"] = {"rows": count}
+
+    outcomes = known_before.judge(wish, seen)
+    for result in outcomes:
+        if result["status"] not in ("found", "not_needed"):
+            # Focus and skip cannot hide this: only the list itself says what is not needed.
+            items.append({"kind": "expected", **result, "state": "open"})
+    has_item = {(item["kind"], item["name"]) for item in items if item["state"] == "open"}
+    accepted = []
+    for key, status, why, next_step in known_before.losses(before, seen):
+        kind, _, name = key.partition(":")
+        if kind == "datasets" and links.ignored_source(name, given):
+            accepted.append(key)
+            continue
+        if (status == "lost" and (kind, name) in has_item) or add(kind, name, status, why, next_step) != "skipped":
+            continue
+        accepted.append(key)
+
+    # Would a missing row have shown? Only a total, another dataset or an expected number can tell.
+    counted = {result["found_in"] for result in outcomes if result.get("counted")}
+    with_total = {(name, path) for name, path, _base in rows}
+    checks: list[dict[str, Any]] = []
+    small = 0
+    sources = {source_of[name]: ("operation" if ("operation", name) in calls else "endpoint", name) for name in main}
+    for source in [*links.from_files, *links.without_ids, *sources]:
+        if links.ignored_source(source, given):
+            continue
+        kind, name = sources.get(source, ("datasets", source))
+        count = seen[f"{kind}:{name}"]["rows"] or 0
+        if count < id_links.FEW_NAMED:
+            small += count > 0 and f"{kind}:{name}" not in counted and (name, main.get(name)) not in with_total
+            continue
+        check: dict[str, Any] = {"dataset": source, "rows": count}
+        others = sorted({other for family in links.families if source in family["datasets"] for other in family["datasets"]} - {source})
+        if f"{kind}:{name}" in counted:
+            check["checked_by"] = "the expected number of rows"
+        elif kind != "datasets" and (name, main[name]) in with_total:
+            check["checked_by"] = "the server's own total or page flags"
+        elif not removal_test:
+            check["checked_by"] = "IDs, without a removal test" if others else None
+        else:
+            result = links.removal_test(source, gaps, given) if source in links.sources else None
+            if result:
+                check["noticed"] = {how: f"{noticed} of {removed}" for how, (noticed, removed) in result.items()}
+                check["compared_with"] = others
+                check["checked_by"] = "IDs in other data" if all(noticed for noticed, _removed in result.values()) else None
+                check["weak"] = any(2 * noticed < removed for noticed, removed in result.values())
+            else:
+                check["checked_by"] = None
+        if not check["checked_by"]:
+            if check.get("noticed"):
+                told = " and ".join(f"{text} {how}" for how, text in check["noticed"].items())
+                why = f"{count} rows; when rows were removed as a test, only this many were noticed: {told}"
+            else:
+                why = f"{count} rows, and nothing else tells whether that is all of them"
+            state = add("datasets", source, "not_checked", why, "find the site's own total or a second source, then use an expected number of rows or a must_exist rule")
+            check["state"] = state
+        checks.append(check)
 
     unloaded = sorted(named_js - loaded_js)
     unopened = sum(len(names) for names in controls.values())
@@ -559,9 +652,20 @@ def build_coverage(
         "Filters and date ranges you did not try: a list that matches its total is only complete for its own arguments.",
         "Rows that every dataset lacks: only a source outside the site, such as a bank statement, can show those.",
     ]
+    if not wish:
+        blind.append("No expected list was given, so something that no capture or file mentions cannot show here.")
+    if wish_changes:
+        blind.append("The expected list differs from the one that the crawl kept: " + "; ".join(wish_changes) + ".")
+    weak = [f"{check['dataset']} ({', '.join(f'{text} {how}' for how, text in check['noticed'].items())})" for check in checks if check["checked_by"] and check.get("weak")]
+    if weak:
+        blind.append(f"Weakly checked, because under half of the rows removed as a test were noticed: {'; '.join(weak[:8])}{f' and {len(weak) - 8} more' if len(weak) > 8 else ''}.")
+    if small:
+        blind.append(f"{small} lists or files with fewer than {id_links.FEW_NAMED} rows were not checked.")
+    if not removal_test:
+        blind.append("The removal test was off, so it is unknown whether the ID comparison would notice missing rows.")
     if links.files:
         blind.append("Plain data files are compared by ID only: their pages and totals are not checked.")
-    if (links.filled or links.sources) and not links.families:
+    if (links.filled or links.sources) and not any(len(family["datasets"]) > 1 for family in links.families):
         blind.append("No two datasets share enough IDs, so none was checked against another. A must_exist rule can compare them.")
     if links.unsure:
         blind.append(f"{len(links.unsure)} pairs of columns hold similar counting numbers under different names and were not compared; see unsure_links.")
@@ -590,13 +694,18 @@ def build_coverage(
         )
     open_items = [item for item in items if item["state"] == "open"]
     held = [item for item in items if item["state"] == "held_back"]
+    unchecked = [item for item in items if item["state"] == "not_checked"]
     return {
         "schema": SCHEMA,
-        "result": "open_items" if open_items else "held_back_items" if held else "no_known_gaps",
-        "ok": not open_items and not held,
+        "paths": known_before.place(paths),
+        "result": "open_items" if open_items else "held_back_items" if held else "not_checked" if unchecked else "no_known_gaps",
+        "ok": not open_items and not held and not unchecked,
         "captures": len(captures),
         "data_files": links.files,
         "compared": f"{len(links.families)} kind{'' if len(links.families) == 1 else 's'} of ID across {len({s for f in links.families for s in f['datasets']})} datasets",
+        "checked": f"{sum(bool(check['checked_by']) for check in checks)} of {len(checks)} datasets",
+        "expected": {"line": known_before.count_line(outcomes), "blocked_by": known_before.blockers(outcomes)} if wish else None,
+        "compared_with_earlier_run": previous is not None,
         "focus": focus,
         "open_count": len(open_items),
         "counts": {
@@ -605,22 +714,31 @@ def build_coverage(
         "states": dict(Counter(item["state"] for item in items)),
         "open": open_items,
         "held_back": [f"{item['kind']}:{item['name']}" for item in held],
+        "not_checked": sorted(unchecked, key=lambda item: -next(check["rows"] for check in checks if check["dataset"] == item["name"])),
         "blind_spots": blind,
         "unopened_controls": controls,
         "scripts_not_loaded": unloaded,
         "id_families": links.families,
         "unsure_links": links.unsure,
         "unmatched_columns": links.unmatched,
+        "checks": checks,
+        "expected_items": outcomes,
+        "seen": known_before.best_of(before, seen, accepted),
         "items": items,
     }
 
 
 def summarize(report: dict[str, Any], limit: int = 40) -> dict[str, Any]:
     """The part to read first; the full report is in coverage.json."""
-    order = ["no_data_seen", "sign_in", "unreadable", "rule_unmet", "rule_broken", "more_than_explained", "short", "over_total", "more_pages", "full_page", "disagree", "partial_ids", "unfinished", "partly_unfinished", "failed", "empty", "partial_scope"]
+    order = ["no_data_seen", "sign_in", "lost", "expected_missing", "expected_empty", "expected_short", "expected_more", "blocked", "fewer_rows", "emptier_fields", "unreadable", "rule_unmet", "rule_broken", "more_than_explained", "short", "over_total", "more_pages", "full_page", "disagree", "partial_ids", "unfinished", "partly_unfinished", "failed", "empty", "partial_scope"]
     ranked = sorted(report["open"], key=lambda item: order.index(item["status"]) if item["status"] in order else len(order))
-    out = {key: report[key] for key in ("result", "ok", "captures", "data_files", "compared", "focus", "open_count", "counts", "states", "held_back", "blind_spots")}
+    out = {key: report[key] for key in ("result", "ok", "captures", "data_files", "compared", "checked", "expected", "compared_with_earlier_run", "focus", "open_count", "counts", "states", "held_back", "blind_spots")}
     out["open"] = [{k: v for k, v in item.items() if k not in ("arguments", "state", "ids", "files", "in", "not_in")} for item in ranked[:limit]]
+    out["not_checked"] = [f"{item['name']}: {item['why']}" for item in report["not_checked"][:limit]]
+    if out["not_checked"]:
+        out["not_checked_next"] = report["not_checked"][0]["next"]
+        if len(report["not_checked"]) > limit:
+            out["not_checked"].append(f"and {len(report['not_checked']) - limit} more")
     if any(item.get("ids") for item in ranked):
         out["ids"] = "The IDs themselves are only in the full report."
     if len(out["held_back"]) > limit:

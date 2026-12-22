@@ -106,6 +106,8 @@ reuse that profile, or let `capture` launch headless Chrome.
    to open pages that the captured ones name. Then `coverage <dirs...>` lists
    what is still missing (`coverage.md`); do this before you call data complete.
    Give it exports in JSON or CSV as well: it lists IDs that one of them lacks.
+   Pass `--expected expected.json`, written before the crawl, to both commands,
+   and `--previous` to compare with an earlier run.
 6. Generate a client from a HAR: `export-client <har> <out_dir> --site <origin>
    [--with-session state.json]`, then check it live: `verify-client <out_dir>`.
 7. Regression/mock gates: `diff <baseline> <current> [--fail-on-change]` compares
@@ -141,6 +143,9 @@ redacted.
 | No resumable multi-page crawl | `crawl` + `crawl-state.json`, skip completed, retry failed | `test_crawl_resume_and_failure` |
 | Success on the pages you knew, silence about the rest | `crawl --discover`, `coverage`, sign-in landing check | `test_capture_coverage.py` |
 | Datasets that each look complete but do not hold the same IDs | `coverage` on captures and data files, `--rules` | `test_id_links.py` |
+| A clean report about data that nothing could check | `not_checked` result, removal test for each dataset | `test_id_links.py`, `test_capture_coverage.py` |
+| Something the user knows about is never found, and nobody notices | `--expected` list, saved before the crawl | `test_capture_coverage.py` |
+| A later run gets less than an earlier one | `--previous`, automatic for a repeated crawl | `test_capture_coverage.py` |
 | No regression/mock conformance check | `diff_captures` + strict `replay_conformance` (JSON/GraphQL incl. mutations) | `test_manifest_verify_diff_and_conformance`, CLI smoke |
 | Client had no sign-in and was never tried | `export-client --with-session`, `verify-client` | `test_signed_in_client_and_verify`, `test_read_only_rules` |
 | Tokens in page scripts survived in `redacted/` | Literal redaction + removal of every known secret value | `test_redacted_copies_hold_no_credentials` |

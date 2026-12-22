@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import capture_coverage as coverage
+import known_before
 import capture_tools
 import extract_network
 import graphql_sdl
@@ -1949,7 +1950,7 @@ def _undiscovered(out: Path, tried: list[str], **options: Any) -> list[str]:
     """Pages the captures name that were not tried, with the first URL's parameters."""
     seed = urllib.parse.urlsplit(tried[0])
     try:
-        report = coverage.build_coverage([out], **options)
+        report = coverage.build_coverage([out], removal_test=False, **options)
     except FileNotFoundError:
         return []
     paths = {urllib.parse.urlsplit(item).path for item in tried}
@@ -1961,11 +1962,13 @@ def _undiscovered(out: Path, tried: list[str], **options: Any) -> list[str]:
 
 
 def _crawl_coverage(out: Path, **options: Any) -> dict[str, Any]:
+    path = out / "coverage.json"
+    previous, note = known_before.earlier_report(path, [out])
     try:
-        report = coverage.build_coverage([out], **options)
+        report = coverage.build_coverage([out], previous=previous, **options)
     except FileNotFoundError:
         return {"result": "nothing_captured", "ok": False}
-    path = out / "coverage.json"
+    report["blind_spots"] += [note] if note else []
     _write_private(path, json.dumps(report, ensure_ascii=False, indent=2))
     return {**coverage.summarize(report, 15), "path": str(path)}
 
@@ -1988,6 +1991,7 @@ def crawl_urls(
     max_pages: int = 50,
     focus: str | None = None,
     skip: str | Path | dict[str, str] | None = None,
+    expected: str | Path | list[Any] | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Capture a list of URLs with a resumable ``crawl-state.json``.
 
@@ -1995,9 +1999,15 @@ def crawl_urls(
     coverage for that. discover also opens the pages that the captured ones
     name, for up to that many rounds and max_pages new pages. Pages whose name
     suggests an action are listed, not opened.
+
+    expected lists what should be there according to another source. A copy is
+    kept before the first page opens, so later runs are judged by it as well.
     """
     out = Path(out_dir)
+    kept = known_before.freeze(out / known_before.FROZEN, expected) if expected is not None else None
     out.mkdir(parents=True, exist_ok=True)
+    if kept:
+        _write_private(out / known_before.FROZEN, kept)
     state_path = out / "crawl-state.json"
     state: dict[str, Any] = {"schema": "cdp-toolkit-crawl/1", "urls": {}}
     if resume and state_path.is_file():
@@ -2091,7 +2101,7 @@ def crawl_urls(
                 failed.append({"url": url, "error": error})
             state["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-        report = _crawl_coverage(out, focus=focus, skip=skip)
+        report = _crawl_coverage(out, focus=focus, skip=skip, expected=expected)
         checks = [{"name": "urls", "ok": not failed, "total": len(unique_urls), "failed": len(failed)}]
         verification = {"ok": not failed, "checks": checks}
         _write_manifest(
@@ -3215,20 +3225,24 @@ def _mcp_tools() -> list[dict[str, Any]]:
                     "max_pages": {"type": "integer", "default": 50, "description": "Most pages that discover may add."},
                     "focus": {"type": "string", "description": "Regex for what matters, such as 'payout|invoice'."},
                     "skip": {"type": "object", "description": "Regex to the reason it does not matter."},
+                    "expected": {"type": "array", "items": {"type": "object"}, "description": "What should be there, written before the crawl from another source: [{name, source, found_by, rows}]. Kept in out_dir. See references/coverage.md."},
                 },
                 ["urls", "out_dir"],
             ),
         },
         {
             "name": "coverage",
-            "description": "List what captures did NOT get: pages and calls the site names but nobody opened or called, lists shorter than the server's total, empty or unfinished answers, sign-in landings, IDs that one dataset has and a matching one lacks, also in plain JSON and CSV files. Run it before saying that data is complete. Offline.",
+            "description": "List what captures did NOT get: pages and calls the site names but nobody opened or called, lists shorter than the server's total, empty or unfinished answers, sign-in landings, IDs that one dataset has and a matching one lacks, also in plain JSON and CSV files, and datasets where a missing row would not have shown (not_checked). Run it before saying that data is complete. Offline.",
             "inputSchema": schema(
                 {
                     "paths": {"type": "array", "items": {"type": "string"}, "description": "Capture, sweep, crawl or data directories (JSON, JSON lines, CSV) to judge together."},
                     "focus": {"type": "string", "description": "Regex for what matters, such as 'payout|invoice'."},
                     "skip": {"type": "object", "description": "Regex to the reason it does not matter."},
                     "rules": {"type": "object", "description": "must_exist, explained and ignore: which IDs must be where, and which gaps are fine. See references/coverage.md."},
-                    "out": {"type": "string", "description": "File for the full report, with the missing IDs."},
+                    "expected": {"type": "array", "items": {"type": "object"}, "description": "What should be there according to another source: [{name, source, found_by, rows}], or blocked and ask. Every item stays in the count."},
+                    "previous": {"type": "string", "description": "Full report of an earlier run: what it had and this one lacks is open."},
+                    "removal_test": {"type": "boolean", "default": True, "description": "Remove rows from a copy and see whether the comparison notices."},
+                    "out": {"type": "string", "description": "File for the full report, with the missing IDs. A report there about the same paths is compared first."},
                     "limit": {"type": "integer", "default": 40},
                 },
                 ["paths"],
@@ -3375,8 +3389,12 @@ def _mcp_tools() -> list[dict[str, Any]]:
     ]
 
 
-def _coverage_command(paths: list[str], *, focus: Any, skip: Any, rules: Any, out: str | None, limit: int) -> dict[str, Any]:
-    report = coverage.build_coverage(paths, focus=focus, skip=skip, rules=rules)
+def _coverage_command(paths: list[str], *, previous: Any, out: str | None, limit: int, **options: Any) -> dict[str, Any]:
+    note = ""
+    if out and previous is None:
+        previous, note = known_before.earlier_report(Path(out), map(Path, paths))
+    report = coverage.build_coverage(paths, previous=previous, **options)
+    report["blind_spots"] += [note] if note else []
     summary = coverage.summarize(report, limit)
     if out:
         _write_private(Path(out), json.dumps(report, ensure_ascii=False, indent=2))
@@ -3431,11 +3449,12 @@ def _mcp_call(name: str, args: dict[str, Any], default_cdp: str | None) -> Any:
             max_pages=int(args.get("max_pages", 50)),
             focus=args.get("focus"),
             skip=args.get("skip"),
+            expected=args.get("expected"),
         )
     if name == "coverage":
         return _coverage_command(
-            args["paths"], focus=args.get("focus"), skip=args.get("skip"), rules=args.get("rules"), out=args.get("out"),
-            limit=int(args.get("limit", 40)),
+            args["paths"], focus=args.get("focus"), skip=args.get("skip"), rules=args.get("rules"), expected=args.get("expected"),
+            previous=args.get("previous"), removal_test=bool(args.get("removal_test", True)), out=args.get("out"), limit=int(args.get("limit", 40)),
         )
     if name == "verify_capture":
         return verify_capture(args["capture_dir"])
@@ -3656,13 +3675,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-pages", type=int, default=50, help="Most pages --discover may add.")
     p.add_argument("--focus", help="Regex for what matters.")
     p.add_argument("--skip", help="JSON file: regex to the reason it does not matter.")
+    p.add_argument("--expected", help="JSON file: what should be there according to another source. Kept in out_dir.")
 
-    p = sub.add_parser("coverage", help="List what captures did not get. Exit 1 while anything is open.")
+    p = sub.add_parser("coverage", help="List what captures did not get. Exit 1 while anything is open or unchecked.")
     p.add_argument("paths", nargs="+", help="Capture, sweep, crawl or data directories (JSON, JSON lines, CSV).")
     p.add_argument("--focus", help="Regex for what matters.")
     p.add_argument("--skip", help="JSON file: regex to the reason it does not matter.")
     p.add_argument("--rules", help="JSON file: which IDs must exist where, and which gaps are fine.")
-    p.add_argument("--out", help="File for the full report, with the missing IDs.")
+    p.add_argument("--expected", help="JSON file: what should be there according to another source.")
+    p.add_argument("--previous", help="Full report of an earlier run: what it had and this one lacks is open.")
+    p.add_argument("--no-removal-test", action="store_true", help="Do not test whether missing rows would be noticed.")
+    p.add_argument("--out", help="File for the full report, with the missing IDs. A report there about the same paths is compared first.")
     p.add_argument("--limit", type=int, default=40)
 
     p = sub.add_parser("verify", help="Verify a capture/sweep/crawl manifest and hashes.")
@@ -3812,11 +3835,15 @@ def main(argv: list[str] | None = None) -> int:
                 max_pages=args.max_pages,
                 focus=args.focus,
                 skip=args.skip,
+                expected=args.expected,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1
         if args.command == "coverage":
-            result = _coverage_command(args.paths, focus=args.focus, skip=args.skip, rules=args.rules, out=args.out, limit=args.limit)
+            result = _coverage_command(
+                args.paths, focus=args.focus, skip=args.skip, rules=args.rules, expected=args.expected, previous=args.previous,
+                removal_test=not args.no_removal_test, out=args.out, limit=args.limit,
+            )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1
         if args.command == "verify":

@@ -119,8 +119,14 @@ class IdLinksTest(unittest.TestCase):
         self._csv("tickets.csv", "Ticket", [str(n) for n in ids])
         self._write("replies.json", [{"ticketId": n} for n in ids for _ in range(3)])
         self.assertEqual(self._gaps(), {})
-        self.assertEqual(self.report["result"], "no_known_gaps")
         self.assertEqual(self.report["compared"], "1 kind of ID across 2 datasets")
+        # A ticket with two replies instead of three looks the same, so the replies are unchecked.
+        self.assertEqual(self.report["result"], "not_checked")
+        self.assertEqual([item["name"] for item in self.report["not_checked"]], ["replies"])
+        self._csv("queue.csv", "Ticket", [str(n) for n in ids])
+        (self.dir / "replies.json").unlink()
+        self.assertEqual(self._gaps(), {})
+        self.assertEqual((self.report["result"], self.report["checked"]), ("no_known_gaps", "2 of 2 datasets"))
 
     def test_very_incomplete_list_is_reported_and_a_rule_lists_the_ids(self) -> None:
         ids = self._numbers(100)
@@ -253,6 +259,71 @@ class IdLinksTest(unittest.TestCase):
         self._write("capture/other.json", {"tickets": [{"number": n} for n in ids]})
         self._csv("export.csv", "Ticket", [str(n) for n in ids])
         self.assertEqual(self._gaps(), {("disagree", "/api/tickets lacks IDs from export"): {str(ids[0])}})
+
+    def test_a_list_that_names_its_own_rows_does_not_hide_missing_ones(self) -> None:
+        """Every employee names a manager from the same list. The payroll has everyone; two managers' own rows are gone."""
+        staff = self._numbers(80)
+        rows = [{"employee_id": n, "manager_id": staff[i % 8]} for i, n in enumerate(staff)]
+        self._write("employees.json", rows[2:])
+        self._csv("payroll.csv", "Employee,Pay", [f"{n},{n % 97}" for n in staff])
+        self.assertEqual(self._gaps(), {("disagree", "employees lacks IDs from employees:[].manager_id, payroll"): set(map(str, staff[:2]))})
+
+        (self.dir / "payroll.csv").unlink()
+        self.assertEqual(self._gaps(), {("disagree", "employees lacks IDs from employees:[].manager_id"): set(map(str, staff[:2]))})
+
+    def test_removed_rows_show_what_the_comparison_can_notice(self) -> None:
+        parcels = self._numbers(100)
+        self._csv("parcels.csv", "Parcel,Van", [f"{n},{n % 7}" for n in parcels])
+        self._csv("invoiced.csv", "parcel_no,cents", [f"{n},{n % 991}" for n in parcels[:70]])  # In the same order.
+        report = coverage.build_coverage([self.dir])
+        noticed = {check["dataset"]: (check["noticed"], check["checked_by"]) for check in report["checks"]}
+        self.assertEqual(noticed["invoiced"], ({"at random": "5 of 5", "from the end": "14 of 14"}, "IDs in other data"))
+        self.assertEqual(noticed["parcels"][0]["from the end"], "0 of 20", "nothing has the last 30 parcels")
+        self.assertIsNone(noticed["parcels"][1])
+        self.assertEqual([item["name"] for item in report["not_checked"]], ["parcels"])
+        self.assertEqual(report["checks"], coverage.build_coverage([self.dir])["checks"], "the same draw every time")
+
+    def test_an_author_does_not_vouch_for_a_comment(self) -> None:
+        people = self._numbers(30, 10**5, 10**6)
+        self._csv("people.csv", "person_id", [str(n) for n in people])
+        self._write("comments.json", [{"comment_id": c, "person_id": people[i % 30]} for i, c in enumerate(self._numbers(120))])
+        self._csv("temperatures.csv", "Room,Degrees", [f"room {n % 4},{n % 9}" for n in range(50)])
+        report = coverage.build_coverage([self.dir])
+        self.assertEqual([item["name"] for item in report["not_checked"]], ["comments", "temperatures"])
+        self.assertIn("50 rows", report["not_checked"][1]["why"])
+        rules = {"ignore": {"^temperatures:": "a sensor log"}}
+        self.assertEqual([item["name"] for item in coverage.build_coverage([self.dir], rules=rules)["not_checked"]], ["comments"])
+        rules["ignore"]["^people:"] = "left out on purpose"
+        (self.dir / "people.csv").unlink()
+        self.assertEqual({item["status"] for item in coverage.build_coverage([self.dir], rules=rules, previous=report)["items"]}, {"not_checked"})
+
+    def test_one_file_per_record_is_known_by_its_file_name(self) -> None:
+        """A download loop that stopped halfway: the files say nothing about which prescriptions they are."""
+        scripts = self._numbers(40)
+        self._csv("prescriptions.csv", "Prescription no", [str(n) for n in scripts])
+        for n in scripts[:30]:
+            self._write(f"labels/label-{n}.json", {"dose": "2 a day", "lines": [{"text": "with water"}, {"text": "after food"}]})
+        self.assertEqual(self._gaps(), {("disagree", "labels lacks IDs from prescriptions"): set(map(str, scripts[30:]))})
+        check = next(check for check in self.report["checks"] if check["dataset"] == "labels")
+        self.assertEqual((check["rows"], check["noticed"]["from the end"]), (30, "6 of 6"))
+
+    def test_two_ids_in_a_file_name_stay_two_kinds_of_id(self) -> None:
+        shops, orders = self._numbers(24), [str(uuid.UUID(int=self.random.getrandbits(128))) for _ in range(48)]
+        self._csv("shops.csv", "shop_id", [str(n) for n in shops])
+        self._csv("orders.csv", "order_id", orders)
+        for n, order in enumerate(orders[:40]):
+            self._write(f"receipts/{shops[n % 24]}_2026-03-01_{order}.json", {"text": "thank you"})
+        self.assertEqual(self._gaps(), {("disagree", "receipts lacks IDs from orders"): set(orders[40:])})
+        self.assertEqual(sorted(family["ids"] for family in self.report["id_families"]), [24, 48])
+
+    def test_rows_are_counted_in_the_main_list_only(self) -> None:
+        songs = self._numbers(50)
+        for page in range(5):
+            rows = [{"song_id": n} for n in songs[page * 10:page * 10 + 10]]
+            self._write(f"songs/page-{page}.json", {"data": {"genres": [{"id": n} for n in range(6)], "songs": rows + [{"song_id": songs[0]}]}})
+        report = coverage.build_coverage([self.dir])
+        self.assertEqual(report["seen"]["datasets:songs"]["rows"], 50, "one song is on every page")
+        self.assertEqual(set(report["seen"]["datasets:songs"]["fields"]), {"data.songs[].song_id"})
 
     def test_command_and_mcp_tool_show_counts_only(self) -> None:
         lost, unpaid = self._shop()
