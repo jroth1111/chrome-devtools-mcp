@@ -47,12 +47,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import capture_coverage as coverage
 import capture_tools
 import extract_network
 import graphql_sdl
 import redact
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 MCP_PROTOCOL_VERSION = "2025-03-26"
 # Keep in sync with TAB_LEASE_MS in src/utils/tabControl.ts.
 TAB_LEASE_MS = 15 * 60 * 1000
@@ -1001,6 +1002,49 @@ def _write_manifest(
     return manifest
 
 
+# What the page offers but the capture did not use. Links keep no query string,
+# because it can hold a session token.
+_LINKS_JS = """[...new Set([...document.querySelectorAll('a[href], area[href]')]
+  .filter(a => a.origin === location.origin && !a.hasAttribute('download'))
+  .map(a => a.origin + a.pathname))]"""
+_PAGE_PROBE_JS = """(() => {
+  const shown = e => e.checkVisibility ? e.checkVisibility() : !!e.getClientRects().length;
+  const name = e => (e.getAttribute('aria-label') || e.innerText || e.name || e.id || e.tagName)
+    .trim().replace(/\\s+/g, ' ').slice(0, 60);
+  const controls = [];
+  const add = (kind, e) => { if (controls.length < 200) controls.push(kind + ': ' + name(e)); };
+  document.querySelectorAll('[aria-expanded="false"], details:not([open]) > summary')
+    .forEach(e => shown(e) && add('closed menu', e));
+  document.querySelectorAll('[role=tab]:not([aria-selected="true"])').forEach(e => shown(e) && add('unopened tab', e));
+  document.querySelectorAll('select').forEach(e => shown(e) && e.options.length > 1
+    && add('list with ' + e.options.length + ' options', {getAttribute: () => e.getAttribute('aria-label'), name: e.name, id: e.id, tagName: 'select'}));
+  document.querySelectorAll('button, a, [role=button]').forEach(e => shown(e)
+    && /^(?:(?:show|view|load|see) (?:more|all)|more|next)\\b/i.test(name(e)) && add('more', e));
+  return {
+    links: ${LINKS},
+    controls: [...new Set(controls)],
+    passwordField: [...document.querySelectorAll('input[type=password]')].filter(shown).length === 1,
+  };
+})()""".replace("${LINKS}", _LINKS_JS)
+_OPEN_MENUS_JS = """(async () => {
+  const links = new Set(), opened = [];
+  const collect = () => ${LINKS}.forEach(l => links.add(l));
+  const here = location.href;
+  const menus = [...document.querySelectorAll('nav, header, [role=navigation], [role=menubar]')]
+    .flatMap(e => [...e.querySelectorAll('button[aria-expanded="false"], [role=button][aria-expanded="false"], [role=menuitem][aria-expanded="false"]')])
+    .filter((e, i, all) => all.indexOf(e) === i && !e.closest('form') && !(e.tagName === 'A' && e.getAttribute('href')));
+  for (const menu of menus.slice(0, 30)) {
+    if (location.href !== here) break;
+    menu.click();
+    await new Promise(r => setTimeout(r, 250));
+    collect();
+    opened.push((menu.getAttribute('aria-label') || menu.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60));
+    if (menu.getAttribute('aria-expanded') === 'true') menu.click();
+  }
+  return {opened, links: [...links]};
+})()""".replace("${LINKS}", _LINKS_JS)
+
+
 def capture_page(
     url: str,
     out_dir: str | Path,
@@ -1022,8 +1066,13 @@ def capture_page(
     strict: bool = False,
     navigate: bool = True,
     action_js: str | None = None,
+    open_menus: bool = False,
 ) -> dict[str, Any]:
-    """Capture a page from ``document_start`` and write HAR + artifacts."""
+    """Capture a page from ``document_start`` and write HAR + artifacts.
+
+    open_menus clicks the closed menus in the page's navigation and keeps the
+    links that show up. Nothing else on the page is clicked.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     browser: ChromeProcess | None = None
@@ -1239,7 +1288,17 @@ def capture_page(
         while time.time() < idle_deadline and time.time() - last_activity[0] < 0.35:
             time.sleep(0.05)
 
+        opened_menus: list[str] = []
+        menu_links: list[str] = []
+        if open_menus:
+            # Some links are only in the page while their menu is open.
+            menus = client.evaluate(_OPEN_MENUS_JS, await_promise=True, return_by_value=True, timeout=timeout)
+            if isinstance(menus, dict):
+                opened_menus, menu_links = menus.get("opened") or [], menus.get("links") or []
+            time.sleep(0.5)
         page_info = client.evaluate("({url: location.href, title: document.title})")
+        probe = client.evaluate(_PAGE_PROBE_JS, return_by_value=True)
+        probe = probe if isinstance(probe, dict) else {}
         if not isinstance(page_info, dict):
             page_info = {"url": url, "title": ""}
 
@@ -1363,10 +1422,18 @@ def capture_page(
                 entry = entries.get(str(source_info.get("requestId") or ""))
                 if isinstance(entry, dict):
                     source_info["url"] = str(entry.get("url") or "")
+        page_doc = {
+            "requestedUrl": url,
+            "signIn": coverage.landed_on_sign_in(url, str(page_info.get("url") or url), bool(probe.get("passwordField"))),
+            "links": sorted(set(probe.get("links") or []) | set(menu_links)),
+            "openedMenus": opened_menus,
+            "controls": probe.get("controls") or [],
+        }
         capture_doc = {
             "url": page_info.get("url") or url,
             "title": page_info.get("title") or "",
             "capturedAt": captured_at,
+            "page": page_doc,
             "requestCount": len(capture_requests),
             "totalDurationMs": round(total_duration_ms, 3),
             "backend": "cdp",
@@ -1545,6 +1612,14 @@ def capture_page(
                     "detail": detail,
                 }
             )
+        if page_doc["signIn"]:
+            checks.append(
+                {
+                    "name": "signed_in",
+                    "ok": False,
+                    "detail": "the browser ended on a sign-in page, so the requested page was not captured",
+                }
+            )
         if not checks:
             checks.append({"name": "capture", "ok": True, "detail": f"{len(capture_requests)} requests"})
         verification = {
@@ -1592,6 +1667,7 @@ def capture_page(
             "web_sockets": {"count": len(web_socket_list), "frame_count": sum(len(item.get("frames") or []) for item in web_socket_list)},
             "event_sources": {"count": len(event_source_list), "event_count": sum(len(item.get("events") or []) for item in event_source_list)},
             "ok": verification["ok"],
+            "sign_in": page_doc["signIn"],
             "verification": verification,
             "manifest": str(out / "manifest.json"),
             "redacted_dir": str(redacted_dir),
@@ -1869,6 +1945,31 @@ def sweep_capture(
 # ---------------------------------------------------------------------------
 
 
+def _undiscovered(out: Path, tried: list[str], **options: Any) -> list[str]:
+    """Pages the captures name that were not tried, with the first URL's parameters."""
+    seed = urllib.parse.urlsplit(tried[0])
+    try:
+        report = coverage.build_coverage([out], **options)
+    except FileNotFoundError:
+        return []
+    paths = {urllib.parse.urlsplit(item).path for item in tried}
+    return [
+        urllib.parse.urlunsplit((seed.scheme, seed.netloc, path, seed.query, ""))
+        for path in coverage.pages_to_open(report)
+        if path not in paths
+    ]
+
+
+def _crawl_coverage(out: Path, **options: Any) -> dict[str, Any]:
+    try:
+        report = coverage.build_coverage([out], **options)
+    except FileNotFoundError:
+        return {"result": "nothing_captured", "ok": False}
+    path = out / "coverage.json"
+    _write_private(path, json.dumps(report, ensure_ascii=False, indent=2))
+    return {**coverage.summarize(report, 15), "path": str(path)}
+
+
 def crawl_urls(
     urls: list[str],
     out_dir: str | Path,
@@ -1883,8 +1984,18 @@ def crawl_urls(
     save_sources: bool = False,
     resume: bool = True,
     wait_for_operation: str | None = None,
+    discover: int = 0,
+    max_pages: int = 50,
+    focus: str | None = None,
+    skip: str | Path | dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Capture a list of URLs with a resumable ``crawl-state.json``."""
+    """Capture a list of URLs with a resumable ``crawl-state.json``.
+
+    ok says that every page was captured, not that nothing is missing: read
+    coverage for that. discover also opens the pages that the captured ones
+    name, for up to that many rounds and max_pages new pages. Pages whose name
+    suggests an action are listed, not opened.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     state_path = out / "crawl-state.json"
@@ -1911,7 +2022,31 @@ def crawl_urls(
             browser = launch_chrome(chrome_path=chrome_path, headless=headless)
             active_cdp = browser.cdp_url
         assert active_cdp is not None
-        for index, url in enumerate(unique_urls):
+        index = -1
+        rounds = 0
+        discovered: list[str] = []
+        stop_reason = "not_requested" if discover <= 0 else "round_limit"
+        queue_: list[str] = list(unique_urls)
+        while True:
+            if not queue_:
+                if rounds >= discover:
+                    break
+                queue_ = _undiscovered(out, unique_urls, focus=focus, skip=skip)
+                if not queue_:
+                    stop_reason = "nothing_new"
+                    break
+                room = max_pages - len(discovered)
+                if len(queue_) > room:
+                    stop_reason = "page_limit"
+                    queue_ = queue_[:room]
+                    discover = 0
+                    if not queue_:
+                        break
+                rounds += 1
+                discovered.extend(queue_)
+                unique_urls.extend(queue_)
+            url = queue_.pop(0)
+            index += 1
             existing = state["urls"].get(url)
             if resume and isinstance(existing, dict) and existing.get("status") == "ok":
                 page_dir = existing.get("out_dir")
@@ -1932,7 +2067,10 @@ def crawl_urls(
                     storage_state=storage_state,
                     extra_headers=extra_headers,
                     wait_for_operation=wait_for_operation,
+                    open_menus=stop_reason != "not_requested",
                 )
+                if capture.get("sign_in"):
+                    raise CDPError("landed on a sign-in page; sign in and run the crawl again")
                 state["urls"][url] = {
                     "status": "ok",
                     "out_dir": str(page_dir),
@@ -1953,6 +2091,7 @@ def crawl_urls(
                 failed.append({"url": url, "error": error})
             state["updatedAt"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
             state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        report = _crawl_coverage(out, focus=focus, skip=skip)
         checks = [{"name": "urls", "ok": not failed, "total": len(unique_urls), "failed": len(failed)}]
         verification = {"ok": not failed, "checks": checks}
         _write_manifest(
@@ -1975,9 +2114,16 @@ def crawl_urls(
             event_sources=None,
             sources=None,
             verification=verification,
-            extra={"state": str(state_path), "urls": unique_urls},
+            extra={
+                "state": str(state_path),
+                "urls": unique_urls,
+                "coverage": {key: report.get(key) for key in ("result", "open_count", "counts")},
+            },
         )
         return {
+            "result": report["result"],
+            "coverage": report,
+            "discovery": {"rounds": rounds, "opened": discovered, "stopped": stop_reason},
             "out_dir": str(out),
             "state_path": str(state_path),
             "total": len(unique_urls),
@@ -3054,7 +3200,7 @@ def _mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "crawl_urls",
-            "description": "Capture a list of URLs into a resumable crawl-state.json; skip completed URLs on rerun.",
+            "description": "Capture a list of URLs into a resumable crawl-state.json; skip completed URLs on rerun. ok means the pages were captured; result and coverage say what is still missing.",
             "inputSchema": schema(
                 {
                     "urls": {"type": "array", "items": {"type": "string"}},
@@ -3065,8 +3211,26 @@ def _mcp_tools() -> list[dict[str, Any]]:
                     "storage_state": {"type": "string"},
                     "resume": {"type": "boolean", "default": True},
                     "wait_for_operation": {"type": "string"},
+                    "discover": {"type": "integer", "default": 0, "description": "Rounds of opening pages that the captured ones name. Also opens navigation menus."},
+                    "max_pages": {"type": "integer", "default": 50, "description": "Most pages that discover may add."},
+                    "focus": {"type": "string", "description": "Regex for what matters, such as 'payout|invoice'."},
+                    "skip": {"type": "object", "description": "Regex to the reason it does not matter."},
                 },
                 ["urls", "out_dir"],
+            ),
+        },
+        {
+            "name": "coverage",
+            "description": "List what captures did NOT get: pages and calls the site names but nobody opened or called, lists shorter than the server's total, empty or unfinished answers, sign-in landings, IDs that lists of the same things disagree on. Run it before saying that data is complete. Offline.",
+            "inputSchema": schema(
+                {
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Capture, sweep or crawl directories to judge together."},
+                    "focus": {"type": "string", "description": "Regex for what matters, such as 'payout|invoice'."},
+                    "skip": {"type": "object", "description": "Regex to the reason it does not matter."},
+                    "out": {"type": "string", "description": "File for the full report."},
+                    "limit": {"type": "integer", "default": 40},
+                },
+                ["paths"],
             ),
         },
         {
@@ -3210,6 +3374,15 @@ def _mcp_tools() -> list[dict[str, Any]]:
     ]
 
 
+def _coverage_command(paths: list[str], *, focus: Any, skip: Any, out: str | None, limit: int) -> dict[str, Any]:
+    report = coverage.build_coverage(paths, focus=focus, skip=skip)
+    summary = coverage.summarize(report, limit)
+    if out:
+        _write_private(Path(out), json.dumps(report, ensure_ascii=False, indent=2))
+        summary["path"] = out
+    return summary
+
+
 def _mcp_call(name: str, args: dict[str, Any], default_cdp: str | None) -> Any:
     if name == "capture_page":
         return capture_page(
@@ -3253,6 +3426,14 @@ def _mcp_call(name: str, args: dict[str, Any], default_cdp: str | None) -> Any:
             storage_state=args.get("storage_state"),
             resume=bool(args.get("resume", True)),
             wait_for_operation=args.get("wait_for_operation"),
+            discover=int(args.get("discover", 0)),
+            max_pages=int(args.get("max_pages", 50)),
+            focus=args.get("focus"),
+            skip=args.get("skip"),
+        )
+    if name == "coverage":
+        return _coverage_command(
+            args["paths"], focus=args.get("focus"), skip=args.get("skip"), out=args.get("out"), limit=int(args.get("limit", 40))
         )
     if name == "verify_capture":
         return verify_capture(args["capture_dir"])
@@ -3469,6 +3650,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--wait-for-operation")
     p.add_argument("--no-headless", action="store_true")
 
+    p.add_argument("--discover", type=int, default=0, metavar="ROUNDS", help="Also open pages the captured ones name.")
+    p.add_argument("--max-pages", type=int, default=50, help="Most pages --discover may add.")
+    p.add_argument("--focus", help="Regex for what matters.")
+    p.add_argument("--skip", help="JSON file: regex to the reason it does not matter.")
+
+    p = sub.add_parser("coverage", help="List what captures did not get. Exit 1 while anything is open.")
+    p.add_argument("paths", nargs="+", help="Capture, sweep or crawl directories.")
+    p.add_argument("--focus", help="Regex for what matters.")
+    p.add_argument("--skip", help="JSON file: regex to the reason it does not matter.")
+    p.add_argument("--out", help="File for the full report.")
+    p.add_argument("--limit", type=int, default=40)
+
     p = sub.add_parser("verify", help="Verify a capture/sweep/crawl manifest and hashes.")
     p.add_argument("capture_dir")
 
@@ -3612,7 +3805,15 @@ def main(argv: list[str] | None = None) -> int:
                 storage_state=args.storage_state,
                 resume=not args.no_resume,
                 wait_for_operation=args.wait_for_operation,
+                discover=args.discover,
+                max_pages=args.max_pages,
+                focus=args.focus,
+                skip=args.skip,
             )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result.get("ok") else 1
+        if args.command == "coverage":
+            result = _coverage_command(args.paths, focus=args.focus, skip=args.skip, out=args.out, limit=args.limit)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1
         if args.command == "verify":

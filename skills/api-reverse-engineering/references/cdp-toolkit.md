@@ -29,8 +29,9 @@ key, or third-party Python package.
 | Evidence manifest + redacted copies + count expectations | api-reverse-engineer redaction + spectral verification | `manifest.json` (SHA-256/size for raw + redacted files, verification checks), `redacted/`, `--expect NAME=N --strict`, `verify_capture()` |
 | Paginated sweep, dedupe, total reconciliation | Wirebrowser pagination + reverseloom row discipline | `sweep_capture()`: per-page captures, `step_js`, dedupe by `id_field`, `expected_total` check |
 | Resumable URL crawl with disk state | reverseloom `web-crawl` | `crawl_urls()`: `crawl-state.json`, skip completed URLs, retry failures |
+| Page discovery + report of what is missing | Crawljax, ZAP, Katana (unvisited pages, menus, routes in scripts) | `crawl_urls(discover=N)`, `coverage`; see `coverage.md` |
 | Capture regression diff + strict replay conformance | breakinggood capture/mock + HAR replay/spectral verification | `diff_captures()` (operations, endpoints, fields, schema, counts); `replay_conformance()` (JSON/GraphQL including mutations) |
-| MCP stdio server | chrome-devtools-mcp, mcp-chrome | `cdp_toolkit.py mcp [--cdp URL]` exposes 15 tools |
+| MCP stdio server | chrome-devtools-mcp, mcp-chrome | `cdp_toolkit.py mcp [--cdp URL]` exposes 16 tools |
 
 ## CLI quick start
 
@@ -62,6 +63,11 @@ python3 cdp_toolkit.py sweep https://admin.booking.com/... /tmp/bdc-sweep \
 # Resumable multi-URL crawl (rerun skips completed URLs)
 python3 cdp_toolkit.py crawl https://admin.booking.com/.../bookings \
   https://admin.booking.com/.../payments /tmp/bdc-crawl --cdp http://127.0.0.1:9222
+
+# Find pages nobody named, then list what is still missing (exit 1 if anything is)
+python3 cdp_toolkit.py crawl https://admin.booking.com/... /tmp/bdc-crawl \
+  --cdp http://127.0.0.1:9222 --discover 3 --max-pages 40
+python3 cdp_toolkit.py coverage /tmp/bdc-crawl /tmp/bdc-sweep
 
 # Verify manifest hashes/checks, diff captures, replay-conform API calls
 python3 cdp_toolkit.py verify /tmp/bdc-capture
@@ -147,7 +153,8 @@ checked = cdp_toolkit.verify_client("/tmp/client")   # read-only calls
 
 - `capture_page(url, out_dir, cdp_url?, wait_ms?, headless?, save_sources?, storage_state?, save_storage_state?, extra_headers?, wait_for_operation?, wait_for_operation_timeout?, expected?, navigate?, action_js?)`
 - `sweep_capture(url, out_dir, step_js, operation?, id_field?, max_pages?, expected_total?, cdp_url?, headless?, wait_ms?, storage_state?, wait_for_operation?)`
-- `crawl_urls(urls, out_dir, cdp_url?, headless?, wait_ms?, storage_state?, resume?, wait_for_operation?)`
+- `crawl_urls(urls, out_dir, cdp_url?, headless?, wait_ms?, storage_state?, resume?, wait_for_operation?, discover?, max_pages?, focus?, skip?)`
+- `coverage(paths, focus?, skip?, out?, limit?)`
 - `verify_capture(capture_dir)`
 - `diff_captures(baseline_path, current_path)`
 - `replay_conformance(har_path, site?, operation?, expected?)`
@@ -262,6 +269,8 @@ proves:
   `expected_total_reached`; `max_pages=1` with `expected_total=5` fails
 - crawl: two URLs complete; rerun skips both; unreachable URL records an
   error and fails the run
+- sign-in landing: a page that ends on a sign-in form fails the capture
+- discovery and coverage: `test_capture_coverage.py`, 10/10
 - MCP `initialize` / `tools/list` / `tools/call` including `capture_page`,
   `sweep_capture`, `crawl_urls`, `verify_capture`, `diff_captures`,
   `replay_conformance`, and unknown-tool error
@@ -292,6 +301,8 @@ BDC baseline check (offline HARs, no live auth needed):
   session or compute request signatures. Never commit `secrets.json`. Use `--storage-state` to inject a saved
   Playwright state, or `--save-storage-state` to hand cookies/localStorage to
   another tool; raw state files contain credentials.
+- `crawl --discover` and `coverage` have blind spots of their own, listed in
+  `coverage.md`.
 - `sweep` and `crawl` rely on the supplied `step_js`/`wait_ms` and stop rules;
   they do not synthesize pagination controls or cursor tokens. `sweep` reads
   records from the chosen operation's extracted JSONL.

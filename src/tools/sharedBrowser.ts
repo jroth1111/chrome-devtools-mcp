@@ -131,7 +131,7 @@ export const setWriteBlocking: PageToolFactory = definePageTool(() => ({
     'Blocks every method except GET, HEAD and OPTIONS, but lets GraphQL queries sent as POST through. ' +
     'Blocked requests fail in the page and stay readable with get_network_request, including their body. ' +
     'Does not cover WebSocket messages, GET requests with side effects, or other pages, including popups. ' +
-    'Turn it off only if the user agreed to the change you are about to make.',
+    'Turn it off only to sign in, or if the user agreed to the change you are about to make.',
   annotations: {
     category: ToolCategory.NETWORK,
     readOnlyHint: false,

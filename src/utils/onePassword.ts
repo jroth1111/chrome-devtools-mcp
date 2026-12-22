@@ -196,3 +196,12 @@ export function belongsToSite(
     );
   });
 }
+
+/** A blocked sign-in form looks like a rejected password. */
+export function assertCanSubmit(isWriteBlocking: boolean): void {
+  if (isWriteBlocking) {
+    throw new Error(
+      'Write blocking is on, so this page cannot submit a sign-in form. Nothing was filled. Turn it off with set_write_blocking, sign in, then turn it on again.',
+    );
+  }
+}

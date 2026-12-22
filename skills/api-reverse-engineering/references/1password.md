@@ -22,6 +22,10 @@ command, and changing items. The user allows any vault.
 
 Needs chrome-devtools-mcp with `--sharedBrowser --onePassword`.
 
+0. If write blocking is on for the page, turn it off with `set_write_blocking`.
+   While it is on, the tool refuses to submit, because a blocked sign-in looks
+   like a rejected password. The same goes for signing in again after a session
+   has ended.
 1. `new_page` with the site, then `take_snapshot`.
 2. `list_1password_logins` shows id, title, username and vault for that site.
    Pick the username the user named. If several fit, prefer the title that names

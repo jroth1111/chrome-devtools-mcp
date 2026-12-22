@@ -102,7 +102,9 @@ reuse that profile, or let `capture` launch headless Chrome.
    each page, dedupes rows, reconciles the total, and stops on
    `expected_total_reached`/`no_new_rows`/`max_pages`.
 5. For multiple URLs: `crawl <urls...> <out_dir>` — writes `crawl-state.json`;
-   reruns skip completed URLs and retry failures.
+   reruns skip completed URLs and retry failures. Add `--discover 3 --max-pages 40`
+   to open pages that the captured ones name. Then `coverage <dirs...>` lists
+   what is still missing (`coverage.md`); do this before you call data complete.
 6. Generate a client from a HAR: `export-client <har> <out_dir> --site <origin>
    [--with-session state.json]`, then check it live: `verify-client <out_dir>`.
 7. Regression/mock gates: `diff <baseline> <current> [--fail-on-change]` compares
@@ -110,7 +112,7 @@ reuse that profile, or let `capture` launch headless Chrome.
    [--operation <Op>] [--expect <Op>=<N>] --strict` replays captured JSON/GraphQL
    calls (including mutation POSTs) and compares response status/bodies.
 8. Run the MCP stdio server: `python3 scripts/cdp_toolkit.py mcp --cdp <url>`
-   (15 tools, including `verify_client`, `sweep_capture`, `crawl_urls`, `verify_capture`,
+   (16 tools, including `coverage`, `verify_client`, `sweep_capture`, `crawl_urls`, `verify_capture`,
    `diff_captures`, `replay_conformance`).
 
 **End state:** HAR + exact bodies + deterministic GraphQL SDL + normalized
@@ -136,10 +138,11 @@ redacted.
 | Only XHR bodies; no push channels | CDP WebSocket frames + SSE events in `capture.json`/manifest | `test_websocket_and_sse_capture` |
 | Single-page captures only | `sweep` with `step_js`, dedupe by id, `expected_total` reconciliation | `test_sweep_pagination_dedupe_and_negative` |
 | No resumable multi-page crawl | `crawl` + `crawl-state.json`, skip completed, retry failed | `test_crawl_resume_and_failure` |
+| Success on the pages you knew, silence about the rest | `crawl --discover`, `coverage`, sign-in landing check | `test_capture_coverage.py` |
 | No regression/mock conformance check | `diff_captures` + strict `replay_conformance` (JSON/GraphQL incl. mutations) | `test_manifest_verify_diff_and_conformance`, CLI smoke |
 | Client had no sign-in and was never tried | `export-client --with-session`, `verify-client` | `test_signed_in_client_and_verify`, `test_read_only_rules` |
 | Tokens in page scripts survived in `redacted/` | Literal redaction + removal of every known secret value | `test_redacted_copies_hold_no_credentials` |
-| MCP parity | 15 MCP tools including capture/sweep/crawl/verify/diff/conformance | `test_mcp_server` |
+| MCP parity | 16 MCP tools including coverage/capture/sweep/crawl/verify/diff/conformance | `test_mcp_server` |
 
 ## 1. chrome-devtools-mcp (default)
 

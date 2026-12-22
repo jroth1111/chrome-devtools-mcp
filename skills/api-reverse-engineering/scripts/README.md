@@ -196,6 +196,11 @@ python3 cdp_toolkit.py sweep https://example.test/list /tmp/sweep \
 python3 cdp_toolkit.py crawl https://example.test/a https://example.test/b \
   /tmp/crawl --cdp http://127.0.0.1:9222
 
+# Find pages nobody named; then list what is still missing (exit 1 if anything is)
+python3 cdp_toolkit.py crawl https://example.test/a /tmp/crawl \
+  --cdp http://127.0.0.1:9222 --discover 3 --max-pages 40
+python3 cdp_toolkit.py coverage /tmp/crawl /tmp/sweep --out /tmp/coverage.json
+
 # Verify evidence; diff captures; replay-conform captured API calls
 python3 cdp_toolkit.py verify /tmp/capture
 python3 cdp_toolkit.py diff /tmp/baseline/capture.json /tmp/current/capture.json --fail-on-change
@@ -206,7 +211,7 @@ python3 cdp_toolkit.py export-client /tmp/capture/capture.har /tmp/client \
   --site https://admin.booking.com --with-session /tmp/state.json
 python3 cdp_toolkit.py verify-client /tmp/client
 
-# MCP stdio server (15 tools: capture, sweep, crawl, verify, diff, conformance,
+# MCP stdio server (16 tools: capture, sweep, crawl, coverage, verify, diff, conformance,
 # sources, snapshot, hook, export, verify-client, extract, sdl, ...)
 python3 cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
 ```
@@ -220,7 +225,7 @@ redacted files and verification checks), and `redacted/` copies. Optional
 `--save-storage-state` writes Playwright-compatible `storage-state.json`
 (cookies + localStorage). `sweep` writes per-page captures plus
 `combined-<operation>.jsonl` and `manifest.json`; `crawl` writes per-URL
-captures plus `crawl-state.json`.
+captures plus `crawl-state.json` and `coverage.json`.
 `export-client` writes `api.json`, `client.py`, `secrets.template.json` and
 `.gitignore`, plus `secrets.json` (owner-only) with `--with-session`;
 URLs, headers, query values and bodies are redacted with `redact.py`

@@ -13,6 +13,11 @@ metadata:
 **Goal:** obtain the exact wire payloads, normalize the records, and prove the
 record count. Do not scrape rendered DOM when the app already fetches JSON.
 
+**Before you say that data is complete,** run `coverage` on your captures and
+report what is still open. A successful capture only proves what you asked for.
+Read `references/coverage.md`; use `crawl --discover` to find pages that nobody
+told you about.
+
 **Ready to use:** chrome-devtools-mcp (default) and `scripts/cdp_toolkit.py`.
 Together they cover sign-in, capture, export and a checked client; see
 "Shared Chrome, start to finish" in `references/happy-paths.md`. Every other
@@ -58,9 +63,12 @@ With the server flag `--sharedBrowser`:
   readable, so you can learn a mutation's shape without sending it. List
   read-only POST endpoints in `allow`. It does not cover WebSocket messages,
   GET requests with side effects, popups or requests the toolkit makes.
+  Sign in first: while it is on, `fill_from_1password` submits nothing. If the
+  session ends, turn it off, sign in, and turn it on again.
 - **Booking.com Partner Central:** pass
-  `allow: ["https://booking.com/__challenge_*"]`, so that the site's own browser
-  check still works. Data comes from `POST /dml/graphql.json` (queries pass);
+  `allow: ["https://booking.com/__challenge_*", "https://www.booking.com/__challenge_*"]`,
+  so that the site's own browser check still works. A page opened without its
+  `ses` parameter lands on sign-in. Data comes from `POST /dml/graphql.json` (queries pass);
   reservations are the `searchReservations` operation. Do not open inboxes
   while exploring: that can mark messages as read.
 
@@ -68,6 +76,7 @@ With the server flag `--sharedBrowser`:
 
 | Situation | Use | Why |
 |---|---|---|
+| Find pages, calls and rows that a capture missed | **scripts/cdp_toolkit.py** `coverage`, `crawl --discover` | Compares the site's own links, code and totals with what you got. |
 | Combined capture + source search + hook + snapshot + client export + auth/sweep/crawl/verify/diff/conformance, stdlib only | **scripts/cdp_toolkit.py** | One CLI/MCP server; no extension or eight-tool install; steals the best mechanism from each tool. |
 | Clean wire capture; exact response bodies; scriptable extraction | **chrome-devtools-mcp** (default) | Direct CDP, no redaction, `get_network_request` saves exact body. |
 | Passive, compact GraphQL JSONL while you click the app | **api-reverse-engineer** | MAIN-world fetch/XHR hook; drops static noise; fix its redaction first. |
@@ -94,7 +103,8 @@ invisible function-call breakpoint hooks (args + return), generated Python
 client, boundary-aware redaction, Playwright storage-state auth handoff with
 session-rotation detection, WebSocket/SSE capture, evidence manifests with
 redacted copies and count expectations, paginated sweep/dedupe/reconciliation,
-resumable URL crawl, capture diffing, and strict replay conformance (including
+resumable URL crawl with page discovery, a coverage report of what is still
+missing, capture diffing, and strict replay conformance (including
 mutations):
 
 ```bash
@@ -104,6 +114,8 @@ python3 scripts/cdp_toolkit.py capture <url> /tmp/capture --cdp http://127.0.0.1
 python3 scripts/cdp_toolkit.py sweep <url> /tmp/sweep --cdp http://127.0.0.1:9222 \
   --step-js "window.__next()" --operation GetPage --id-field id --expected-total 5
 python3 scripts/cdp_toolkit.py crawl <url1> <url2> /tmp/crawl --cdp http://127.0.0.1:9222
+python3 scripts/cdp_toolkit.py crawl <url> /tmp/crawl --cdp http://127.0.0.1:9222 --discover 3 --max-pages 40
+python3 scripts/cdp_toolkit.py coverage /tmp/crawl /tmp/sweep --focus 'payout|invoice'
 python3 scripts/cdp_toolkit.py verify /tmp/capture
 python3 scripts/cdp_toolkit.py diff /tmp/baseline/capture.json /tmp/current/capture.json --fail-on-change
 python3 scripts/cdp_toolkit.py conformance /tmp/capture/capture.har --strict
@@ -174,7 +186,8 @@ examples: `scripts/README.md`.
 | `har_replay.py` | Replay a HAR on localhost with origin rewriting and GraphQL `operationName` routing; makes tools comparable after auth expires. |
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured queries + responses; no LLM key. |
 | `capture_tools.py` | Manifest hashing/verification, capture diffing, and strict replay conformance (JSON/GraphQL, including mutations); used by `cdp_toolkit.py`. |
-| `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export and live check, redaction, storage-state auth, WebSocket/SSE, sweep, resumable crawl, verify/diff/conformance; CLI + MCP server (15 tools). |
+| `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export and live check, redaction, storage-state auth, WebSocket/SSE, sweep, resumable crawl with discovery, coverage, verify/diff/conformance; CLI + MCP server (16 tools). |
+| `capture_coverage.py` | Lists what captures did not get: pages, calls, rows and IDs; used by `cdp_toolkit.py`. See `references/coverage.md`. |
 | `test_cdp_toolkit.py` | End-to-end headless-Chrome tests for `cdp_toolkit.py`, including negative cases. |
 
 Quick BDC baseline:

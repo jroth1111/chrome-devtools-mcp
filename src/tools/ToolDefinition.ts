@@ -606,6 +606,7 @@ export type ContextPage = Readonly<{
   mockNetwork(input: NetworkMockInput): Promise<NetworkOverride>;
   listNetworkMocks(filter?: NetworkMockFilter): NetworkOverride[];
   removeNetworkMocks(filter: NetworkMockFilter): Promise<number>;
+  isWriteBlocking(): boolean;
   /** Returns how many requests the previous state blocked. */
   setWriteBlocking(enabled: boolean, allow?: string[]): Promise<number>;
 }>;

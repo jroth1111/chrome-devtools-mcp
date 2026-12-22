@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {describe, it} from 'node:test';
 
 import {
+  assertCanSubmit,
   belongsToSite,
   credentialHost,
   fieldValue,
@@ -22,6 +23,11 @@ describe('onePassword', () => {
     assert.ok(!belongsToSite(urls, 'example.com.evil.test'));
     assert.ok(!belongsToSite([{href: 'https://a.0.0.1/'}, {href: ''}], '0.0.1'));
     assert.ok(!belongsToSite([], 'example.com'));
+  });
+
+  it('refuses to submit while write blocking is on', () => {
+    assert.throws(() => assertCanSubmit(true), /Nothing was filled/);
+    assertCanSubmit(false);
   });
 
   it('accepts only secure pages', () => {

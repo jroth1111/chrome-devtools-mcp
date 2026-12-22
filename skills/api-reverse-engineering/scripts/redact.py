@@ -71,11 +71,17 @@ _SENSITIVE_SUFFIXES = (
     "xsrftoken",
 )
 
-_EMBEDDED_QUERY_RE = re.compile(
-    r"([?&](?:ses|token|access_token|refresh_token|id_token|api_key|apikey|"
-    r"secret|password|passwd|code)=)([^&#\s]+)",
-    re.IGNORECASE,
+_QUERY_NAMES = r"(?:ses|token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|code)"
+_EMBEDDED_QUERY_RE = re.compile(r"([?&]" + _QUERY_NAMES + r"=)([^&#\s]+)", re.IGNORECASE)
+# The same inside a URL that is itself a parameter: ...?back=https%3A%2F%2Fx%2F%3Fses%3Dabc
+_ENCODED_QUERY_RE = re.compile(
+    r"(%(?:25)*(?:3F|26)" + _QUERY_NAMES + r"%(?:25)*3D)((?:(?!%(?:25)*(?:26|23))[^&#\s\"'<>\\])+)", re.IGNORECASE
 )
+
+
+def _redact_query_values(text: str) -> str:
+    text = _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, text)
+    return _ENCODED_QUERY_RE.sub(r"\1" + REDACTED, text)
 
 
 def _norm_key(key: str) -> str:
@@ -118,7 +124,7 @@ def redact_url(url: str) -> str:
     try:
         parts = urlsplit(url)
     except ValueError:
-        return _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, url)
+        return _redact_query_values(url)
     netloc = parts.netloc
     if "@" in netloc:
         userinfo, host = netloc.rsplit("@", 1)
@@ -127,7 +133,7 @@ def redact_url(url: str) -> str:
             netloc = f"{user}:{REDACTED}@{host}"
     query = _redact_query_string(parts.query)
     rebuilt = urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
-    return _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, rebuilt)
+    return _redact_query_values(rebuilt)
 
 
 # A credential written as a literal in JavaScript or GraphQL, such as
@@ -160,7 +166,7 @@ def _redact_tag(match: re.Match[str]) -> str:
 
 
 def _redact_embedded(text: str) -> str:
-    text = _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, text)
+    text = _redact_query_values(text)
     text = _LITERAL_RE.sub(_redact_literal, text)
     text = _TAG_RE.sub(_redact_tag, text)
     text = _JWT_RE.sub(REDACTED, text)

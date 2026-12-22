@@ -312,6 +312,10 @@ export class NetworkOverrideManager {
     });
   }
 
+  get isWriteBlocking(): boolean {
+    return this.#writeBlocker !== undefined;
+  }
+
   /** Returns how many requests the previous state blocked. */
   async setWriteBlocking(enabled: boolean, allow?: string[]): Promise<number> {
     return await this.#runLifecycleOperation(async () => {

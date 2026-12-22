@@ -5,6 +5,7 @@
 import type {ElementHandle, Page} from '../third_party/browser.js';
 import {zod} from '../third_party/index.js';
 import {
+  assertCanSubmit,
   belongsToSite,
   credentialHost,
   fieldValue,
@@ -126,7 +127,8 @@ export const fillFrom1Password: PageToolFactory = definePageTool(() => ({
     'Fills a username, password or one-time code from 1Password into the page without showing it to you, and submits passwords and codes right away. ' +
     'Use it only to sign in where the user asked you to. ' +
     'Refuses if the website is not one saved in the 1Password item, or if it has just rejected the password. ' +
-    'Requests made meanwhile are not recorded and not blocked by set_write_blocking. ' +
+    'Requests made meanwhile are not recorded. ' +
+    'Turn set_write_blocking off before signing in and on again afterwards: while it is on, nothing is submitted. ' +
     'The user may have to approve the request in 1Password.',
   annotations: {
     category: ToolCategory.INPUT,
@@ -179,6 +181,9 @@ export const fillFrom1Password: PageToolFactory = definePageTool(() => ({
       if (field !== 'one-time code') {
         throw new Error(`Element uid "${uid}" is not a ${field} input.`);
       }
+    }
+    if (field !== 'username' || submitUid) {
+      assertCanSubmit(request.page.isWriteBlocking());
     }
 
     // The frame decides: a page can embed the form of another website.
