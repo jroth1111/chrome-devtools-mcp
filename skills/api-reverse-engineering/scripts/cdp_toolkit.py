@@ -53,6 +53,8 @@ import redact
 
 __version__ = "1.1.0"
 MCP_PROTOCOL_VERSION = "2025-03-26"
+# Keep in sync with TAB_LEASE_MS in src/utils/tabControl.ts.
+TAB_LEASE_MS = 15 * 60 * 1000
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -434,6 +436,55 @@ def close_page(cdp_url: str, target_id: str | None) -> None:
         pass
 
 
+def _tab_state(cdp_url: str, target_id: str) -> dict[str, Any]:
+    """Read the state chrome-devtools-mcp --sharedBrowser keeps for a tab."""
+    root = os.environ.get("CHROME_DEVTOOLS_MCP_TAB_STATE_DIR")
+    base = Path(root) if root else Path.home() / ".cache/chrome-devtools-mcp/tabs"
+    if not base.is_dir():
+        return {}
+    version = _http_json(cdp_url.rstrip("/") + "/json/version") or {}
+    browser_id = str(version.get("webSocketDebuggerUrl") or "").rsplit("/", 1)[-1]
+    path = base / Path(browser_id).name / f"{Path(target_id).name}.json"
+    if not browser_id or not path.exists():
+        return {}
+    state = json.loads(path.read_text(encoding="utf-8"))
+    return state if isinstance(state, dict) else {}
+
+
+def _ancestor_pids() -> set[int]:
+    listing = subprocess.run(
+        ["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, check=False
+    ).stdout
+    parents = {int(pid): int(ppid) for pid, ppid in (line.split() for line in listing.splitlines())}
+    found: set[int] = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in found:
+        found.add(pid)
+        pid = parents.get(pid, 0)
+    return found
+
+
+def tab_refusal(cdp_url: str, target_id: str) -> str | None:
+    """Why this process must leave a tab alone, or None if it may use it."""
+    state = _tab_state(cdp_url, target_id)
+    hold = state.get("hold")
+    if hold:
+        return f"the user has control of this tab ({hold.get('reason')}); wait until they give it back"
+    owner = state.get("owner") or {}
+    if not owner or time.time() * 1000 - owner.get("lastUsed", 0) > TAB_LEASE_MS:
+        return None
+    try:
+        os.kill(owner["pid"], 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    # The MCP server and this script can belong to the same agent.
+    if owner.get("agentPid") in _ancestor_pids():
+        return None
+    return f"another agent (process {owner['pid']}) is using this tab"
+
+
 def connect_page(
     cdp_url: str,
     *,
@@ -443,6 +494,12 @@ def connect_page(
 ) -> tuple[CDPClient, dict[str, Any], bool]:
     """Return ``(client, target, created)`` for a page target."""
     if cdp_url.startswith("ws://") or cdp_url.startswith("wss://"):
+        parts = urllib.parse.urlsplit(cdp_url)
+        if parts.path.startswith("/devtools/page/"):
+            http_base = f"{'https' if parts.scheme == 'wss' else 'http'}://{parts.netloc}"
+            refusal = tab_refusal(http_base, parts.path.rsplit("/", 1)[-1])
+            if refusal:
+                raise CDPError(refusal)
         return CDPClient(cdp_url), {"id": "direct", "url": "", "webSocketDebuggerUrl": cdp_url}, False
     if not reuse_page:
         target = create_page(cdp_url)
@@ -452,9 +509,13 @@ def connect_page(
         pages = [p for p in pages if target_url in (p.get("url") or "")]
         if not pages:
             raise CDPError(f"no page matching {target_url!r} at {cdp_url}")
-    if pages:
-        target = pages[0]
-        return CDPClient(target["webSocketDebuggerUrl"]), target, False
+    refusal = None
+    for target in pages:
+        refusal = tab_refusal(cdp_url, str(target["id"]))
+        if refusal is None:
+            return CDPClient(target["webSocketDebuggerUrl"]), target, False
+    if target_url and refusal:
+        raise CDPError(f"cannot use the page matching {target_url!r}: {refusal}")
     if not create_if_missing:
         raise CDPError(f"no page targets at {cdp_url}")
     target = create_page(cdp_url)

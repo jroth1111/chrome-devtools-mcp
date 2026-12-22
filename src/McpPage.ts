@@ -1054,6 +1054,11 @@ export class McpPage implements ContextPage {
     return await manager.remove(filter);
   }
 
+  async setWriteBlocking(enabled: boolean, allow?: string[]): Promise<number> {
+    const manager = await this.#getNetworkOverrideManagerForChanges();
+    return await manager.setWriteBlocking(enabled, allow);
+  }
+
   async executeThirdPartyDeveloperTool(
     toolName: string,
     params: Record<string, unknown>,

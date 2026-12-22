@@ -6,3 +6,7 @@
 // modules because `createTools()` instantiates every export of those.
 export const LIST_CONSOLE_MESSAGES_TOOL_NAME = 'list_console_messages';
 export const GET_CONSOLE_MESSAGE_TOOL_NAME = 'get_console_message';
+export const HAND_OFF_TOOL_NAME = 'hand_off_to_user';
+export const WAIT_FOR_USER_TOOL_NAME = 'wait_for_user';
+export const CANCEL_HANDOFF_TOOL_NAME = 'cancel_handoff';
+export const FILL_FROM_1PASSWORD_TOOL_NAME = 'fill_from_1password';

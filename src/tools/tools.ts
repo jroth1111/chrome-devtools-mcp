@@ -17,10 +17,12 @@ import * as memoryTools from './memory.js';
 import * as networkTools from './network.js';
 import * as pagesTools from './pages.js';
 import * as performanceTools from './performance.js';
+import * as onePasswordTools from './onePassword.js';
 import * as pwaTools from './pwa.js';
 import * as screencastTools from './screencast.js';
 import * as screenshotTools from './screenshot.js';
 import * as scriptTools from './script.js';
+import * as sharedBrowserTools from './sharedBrowser.js';
 import * as slimTools from './slim/tools.js';
 import * as snapshotTools from './snapshot.js';
 import * as thirdPartyDeveloperTools from './thirdPartyDeveloper.js';
@@ -46,6 +48,8 @@ export const createTools = (args: ParsedArguments): AnyToolDefinition[] => {
     ...Object.values(screencastTools),
     ...Object.values(screenshotTools),
     ...Object.values(scriptTools),
+    ...Object.values(sharedBrowserTools),
+    ...Object.values(onePasswordTools),
     ...Object.values(slimTools),
     ...Object.values(snapshotTools),
     ...Object.values(thirdPartyDeveloperTools),

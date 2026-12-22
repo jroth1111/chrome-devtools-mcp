@@ -15,6 +15,8 @@ import {
   validateNetworkUrl,
 } from './utils/network.js';
 import {getFilterableResourceType} from './utils/resourceType.js';
+import {isPageHeld} from './utils/tabControl.js';
+import {WriteBlocker} from './utils/writeBlocking.js';
 
 interface BaseNetworkOverride {
   urlPattern: string;
@@ -172,6 +174,7 @@ export class NetworkOverrideManager {
   #page: Page;
   #overrides = new Map<number, StoredNetworkOverride>();
   #nextId = 1;
+  #writeBlocker?: WriteBlocker;
   #active = false;
   #cacheDisabled = false;
   #disposed = false;
@@ -289,7 +292,7 @@ export class NetworkOverrideManager {
       if (removed === 0) {
         return 0;
       }
-      if (overrides.size === 0) {
+      if (overrides.size === 0 && !this.#writeBlocker) {
         try {
           await this.#deactivate();
         } catch (error) {
@@ -309,6 +312,30 @@ export class NetworkOverrideManager {
     });
   }
 
+  /** Returns how many requests the previous state blocked. */
+  async setWriteBlocking(enabled: boolean, allow?: string[]): Promise<number> {
+    return await this.#runLifecycleOperation(async () => {
+      if (this.#disposed) {
+        throw new Error('Cannot block writes after the page was disposed.');
+      }
+      const previous = this.#writeBlocker;
+      if (enabled) {
+        const next = new WriteBlocker(allow);
+        await this.#activate();
+        // Requests answered by a service worker would skip the interception.
+        await this.#page.setBypassServiceWorker(true);
+        this.#writeBlocker = next;
+      } else if (previous) {
+        if (this.#overrides.size === 0) {
+          await this.#deactivate();
+        }
+        this.#writeBlocker = undefined;
+        await this.#page.setBypassServiceWorker(false);
+      }
+      return previous?.blocked ?? 0;
+    });
+  }
+
   async dispose(): Promise<void> {
     await this.#runLifecycleOperation(async () => {
       if (this.#disposed) {
@@ -316,6 +343,7 @@ export class NetworkOverrideManager {
       }
       this.#disposed = true;
       this.#overrides.clear();
+      this.#writeBlocker = undefined;
       try {
         await this.#deactivate();
       } catch (error) {
@@ -409,6 +437,19 @@ export class NetworkOverrideManager {
       }
     }
     if (request.isInterceptResolutionHandled()) {
+      return;
+    }
+
+    // The user may change data, for example by signing in.
+    if (
+      !isPageHeld(this.#page) &&
+      this.#writeBlocker?.shouldBlock({
+        url: request.url(),
+        method: request.method(),
+        body: request.postData(),
+      })
+    ) {
+      await this.#abortRequest(request, 'blockedbyclient');
       return;
     }
 
@@ -528,12 +569,15 @@ export class NetworkOverrideManager {
     }
   }
 
-  async #abortRequest(request: HTTPRequest): Promise<void> {
+  async #abortRequest(
+    request: HTTPRequest,
+    reason: 'failed' | 'blockedbyclient' = 'failed',
+  ): Promise<void> {
     if (request.isInterceptResolutionHandled()) {
       return;
     }
     try {
-      await request.abort('failed');
+      await request.abort(reason);
     } catch (error) {
       logger?.('Failed to abort an intercepted network request', error);
     }

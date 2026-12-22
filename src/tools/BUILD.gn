@@ -48,6 +48,8 @@ for_agents_module("tools") {
     "screencast.ts",
     "screenshot.ts",
     "script.ts",
+    "onePassword.ts",
+    "sharedBrowser.ts",
     "snapshot.ts",
     "tools.ts",
     "webauthn.ts",

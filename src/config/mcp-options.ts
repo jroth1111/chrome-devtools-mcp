@@ -46,6 +46,8 @@ export interface McpArguments
   javascriptEvaluation: boolean;
   fileNavigations: boolean;
   backgroundNewPages: boolean;
+  sharedBrowser: boolean;
+  onePassword: boolean;
   sourceMaps: boolean;
   maxNavigationSaved: number;
   clearcutEndpoint?: string;
@@ -203,6 +205,20 @@ export const mcpOptions: McpOptions = {
     default: false,
     describe:
       'Set to true to open every page created by new_page in the background, without bringing it to the front, whatever the tool call passes for background. Useful when several agents or the user share one visible browser and new tabs should not take focus.',
+    reloadable: true,
+  },
+  sharedBrowser: {
+    type: 'boolean',
+    default: false,
+    describe:
+      'Set to true if the user or other agents use the same browser. Adds tools to hand a page to the user and to block writes, and refuses pages that the user or another agent controls.',
+    reloadable: true,
+  },
+  onePassword: {
+    type: 'boolean',
+    default: false,
+    describe:
+      'Set to true to let the agent sign in with logins from 1Password through its CLI (op). Adds tools that fill a login into a page of the website it is saved for, without showing the password to the agent.',
     reloadable: true,
   },
   sourceMaps: {

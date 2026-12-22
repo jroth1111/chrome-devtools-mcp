@@ -19,13 +19,16 @@ for_agents_test_module("utils") {
     "logger.test.ts",
     "network.test.ts",
     "pagination.test.ts",
+    "onePassword.test.ts",
     "raceWithSignal.test.ts",
     "raceWithTimeout.test.ts",
     "resourceType.test.ts",
+    "tabControl.test.ts",
     "target.test.ts",
     "text.test.ts",
     "timeout.test.ts",
     "url.test.ts",
+    "writeBlocking.test.ts",
   ]
 
   ts_deps = [

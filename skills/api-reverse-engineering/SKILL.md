@@ -1,6 +1,11 @@
 ---
 name: api-reverse-engineering
 description: Reverse-engineer a live web app's API and extract exact records (GraphQL/REST JSON) from authenticated pages while discarding page noise. Use when asked to break through a page, harvest API responses, capture endpoints, generate a client, or export records from a browser app.
+disable-model-invocation: true
+user-invocable: true
+metadata:
+  intent: I want a live web app's API reverse-engineered and its exact records or a client exported from a signed-in page
+  not-for: a kept, verified client or site skill for one workflow → /api-workflow; ordinary browsing → /browser
 ---
 
 # API Reverse Engineering
@@ -17,6 +22,34 @@ skills/control docs are vendored under `upstream/` (index:
 `upstream/README.md`), and the effective upstream source is vendored under
 `upstream-code/` (index: `upstream-code/README.md`). Executable helpers that
 turn the rules into checks live in `scripts/` (index: `scripts/README.md`).
+
+## Shared signed-in Chrome
+
+On a machine set up with the `agent-chrome` launcher, chrome-devtools-mcp and
+`scripts/cdp_toolkit.py --cdp http://127.0.0.1:9222` use one dedicated Chrome
+profile. If nothing answers on that port, ask the user to run `agent-chrome`.
+Any program on the machine can control that Chrome while it runs.
+
+With the server flag `--sharedBrowser`:
+
+- **1Password:** read `references/1password.md` before any 1Password action. If
+  the user asks you to sign in, use `fill_from_1password`.
+- **Sign-in by the user:** call `hand_off_to_user` with a short reason, tell the user, then
+  call `wait_for_user` until they give the page back. Never ask for or type a
+  password or one-time code. Nothing on the page is recorded meanwhile. If the
+  user presses "Stop agent", stop.
+- **Tabs:** open your own with `new_page`. A tab another agent used in the last
+  15 minutes is refused, by the toolkit too. The toolkit does not claim tabs.
+- **Exploring:** call `set_write_blocking` with `enabled: true` before clicking
+  around a live account. Writes fail in the page but their request bodies stay
+  readable, so you can learn a mutation's shape without sending it. List
+  read-only POST endpoints in `allow`. It does not cover WebSocket messages,
+  GET requests with side effects, popups or requests the toolkit makes.
+- **Booking.com Partner Central:** pass
+  `allow: ["https://booking.com/__challenge_*"]`, so that the site's own browser
+  check still works. Data comes from `POST /dml/graphql.json` (queries pass);
+  reservations are the `searchReservations` operation. Do not open inboxes
+  while exploring: that can mark messages as read.
 
 ## Pick the tool
 
@@ -217,7 +250,8 @@ python3 scripts/graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
   mock-server zip generation require `pwsh`; both failed without it.
 - **rever-browser:** `revb skill` failed ENOENT in the packaged build; read
   `skills/rever/cli.md` from the repo. Six `bp_*` breakpoint tools are marked
-  nonfunctional. `list_requests` has a default limit; paginate.
+  nonfunctional. Since v0.3.5 outside agents can read cookies and storage
+  (unmasked) and replay requests; evaluate and crafted sends stay refused. `list_requests` has a default limit; paginate.
 - **API reverse engineering extension:** `api-reverse-engineer` is a Chrome MV3
   extension. Its `preset: graphql` filters to `/graphql` in the URL. Capture
   rows are JSONL with `request`, `response`, `duration_ms`.
@@ -233,11 +267,12 @@ python3 scripts/graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
   at 20,000); 403/503/Cloudflare challenges abort; repo mode executes untrusted
   code after a heuristic scan.
 - **Auth/redaction:** never leak `ses` or cookie values. `export_client` and
-  `scan_secrets` mask secrets; `get_request` may return raw headers.
+  `scan_secrets` mask secrets; captured bodies and URLs can still hold tokens.
 
 ## References
 
 - `references/happy-paths.md` - shortest verified path for each of the 15 tools.
+- `references/1password.md` - rules and steps for every 1Password action.
 - `references/tool-matrix.md` - ranked comparison, timings, output sizes.
 - `references/chrome-devtools-mcp.md` - default CDP workflow and tool params.
 - `references/rever-browser.md` - Rever CLI and export client.

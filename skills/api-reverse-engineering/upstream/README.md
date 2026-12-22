@@ -14,7 +14,7 @@ need exact commands, schemas, or the original methodology. Selected upstream
 
 | Project | Source commit / snapshot | Copied files | Why effective |
 |---|---|---|---|
-| **rever-browser** | `greekr4/rever-browser` `0b90f81` | `rever/SKILL.md`, `rever/cli.md` | The actual `revb` agent skill: DOM-first workflow, never sign in, side-effect confirmation, secret masking, `revb run` stop-on-failure, result pagination. |
+| **rever-browser** | `greekr4/rever-browser` `18807a5` (v0.3.5) | `rever/SKILL.md`, `rever/cli.md` | The actual `revb` agent skill: DOM-first workflow, never sign in, side-effect confirmation, secret masking, `revb run` stop-on-failure, result pagination. |
 | **api-reverse-engineer** | `ctala/api-reverse-engineer` `2196640` | `api-reverse-engineer/api-reverse-engineer.md`, `chrome-mv3-extension-engineer.md`, `levantamiento-2026-06-24.md` | API method skill: capture at `document_start`, Discover vs Full, replay-vs-session header classification, fail-closed recursive redaction, `*_token`/`*_secret`, single-source presets. Extension-engineer skill: MV3 service-worker/OPFS/message-seam traps. |
 | **spectral** | `spectral-mcp/spectral` `4c0367a` | `spectral/CLAUDE.md`, `rules-cli.md`, `rules-extension.md`, `MCP.md` | Capture-bundle format, GraphQL `__typename` injection and APQ rejection, UI-action/trace correlation, LLM-first base-URL and endpoint grouping, TypeRegistry-to-SDL, `$param` MCP tool templates, auth-script separation. |
 | **ghostwire** | `sofianeelhor/ghostwire` `c3377f8` | `ghostwire/README.md`, `obfuscated-recovery.md` | Invisible `Debugger.setBreakpointOnFunctionCall` hooks over `--remote-debugging-pipe`, whole-target graph, `evaluateOnCallFrame`, `gw_verify` oracle with counterexamples. |

@@ -27,13 +27,16 @@ for_agents_module("utils") {
     "network.ts",
     "pagination.ts",
     "polyfill.ts",
+    "onePassword.ts",
     "raceWithSignal.ts",
     "raceWithTimeout.ts",
     "resourceType.ts",
+    "tabControl.ts",
     "target.ts",
     "text.ts",
     "timeout.ts",
     "url.ts",
+    "writeBlocking.ts",
     "zod.ts",
   ]
 

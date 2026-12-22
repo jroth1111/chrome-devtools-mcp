@@ -92,7 +92,8 @@ python3 cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
 ```
 
 `--target-url` selects a page by URL substring. Without it, the first page
-target is used. `capture` without `--cdp` launches Chrome headless; pass
+target is used. Tabs that the user or another agent controls through
+chrome-devtools-mcp `--sharedBrowser` are skipped, or refused if selected. `capture` without `--cdp` launches Chrome headless; pass
 `--cdp` to reuse a signed-in browser (cookies stay in that profile).
 
 ## Python API

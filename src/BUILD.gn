@@ -10,6 +10,7 @@ for_agents_module("core") {
     "LogpointManager.ts",
     "McpWorker.ts",
     "NetworkOverrideManager.ts",
+    "UserHandoff.ts",
   ]
 
   ts_deps = [

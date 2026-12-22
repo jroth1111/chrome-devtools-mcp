@@ -34,11 +34,17 @@ import {
   type FileVerificationOption,
   type ToolDefinition,
 } from './tools/ToolDefinition.js';
+import {
+  CANCEL_HANDOFF_TOOL_NAME,
+  HAND_OFF_TOOL_NAME,
+  WAIT_FOR_USER_TOOL_NAME,
+} from './tools/toolNames.js';
 import {getErrorMessage, toError} from './utils/errorHandling.js';
 import {fileUrlToPathWithPosixFallback} from './utils/files.js';
 import {logger} from './utils/logger.js';
 import {raceWithSignal} from './utils/raceWithSignal.js';
 import {raceWithTimeout} from './utils/raceWithTimeout.js';
+import {TabControl} from './utils/tabControl.js';
 import type {TaskQueue} from './utils/TaskRunner.js';
 import {isLocalBrowserEndpoint} from './utils/url.js';
 
@@ -265,6 +271,44 @@ function routedPageId(
     : undefined;
 }
 
+/** Tools without page scope that still read or control a page. */
+const PAGE_CONTROLLING_TOOLS = new Set([
+  'close_page',
+  'evaluate_script',
+  'trigger_extension_action',
+]);
+
+/** Throws if the user or another agent controls the page the call targets. */
+function requireTabAccess(
+  tool: ToolDefinition | DefinedPageTool,
+  params: Record<string, unknown>,
+  context: McpContext,
+  control: TabControl,
+  page: McpPage | undefined,
+): void {
+  if (page) {
+    if (tool.name === WAIT_FOR_USER_TOOL_NAME) {
+      return;
+    }
+    if (
+      tool.name === HAND_OFF_TOOL_NAME ||
+      tool.name === CANCEL_HANDOFF_TOOL_NAME
+    ) {
+      control.claim(page.targetId);
+      return;
+    }
+    control.requireAccess(page.targetId);
+    return;
+  }
+  if (PAGE_CONTROLLING_TOOLS.has(tool.name)) {
+    const target =
+      typeof params['pageId'] === 'number'
+        ? context.getPageById(params['pageId'])
+        : context.getSelectedMcpPage();
+    control.requireAccess(target.targetId);
+  }
+}
+
 export class ToolHandler {
   #tool: AnyToolDefinition;
   #config: ReadonlyServerConfig;
@@ -409,6 +453,9 @@ export class ToolHandler {
       response.setReconnectNotice();
     }
     let page: McpPage | undefined;
+    const control = this.#config.resolved.sharedBrowser
+      ? new TabControl(browser.wsEndpoint())
+      : undefined;
     try {
       await validateToolFiles(tool, params, context, isLocalBrowser(browser));
       signal.throwIfAborted();
@@ -418,6 +465,9 @@ export class ToolHandler {
           pageId !== undefined
             ? context.getPageById(pageId)
             : context.getSelectedMcpPage();
+        if (control) {
+          requireTabAccess(tool, params, context, control, page);
+        }
         await page?.init({emulateFocus: true});
         signal.throwIfAborted();
         response.setPage(page);
@@ -438,6 +488,9 @@ export class ToolHandler {
           context,
         );
       } else {
+        if (control) {
+          requireTabAccess(tool, params, context, control, undefined);
+        }
         await tool.handler(
           {
             params,
@@ -446,6 +499,19 @@ export class ToolHandler {
           response,
           context,
         );
+        if (control && tool.name === 'new_page') {
+          control.claim(context.getSelectedMcpPage().targetId);
+        }
+        if (control && tool.name === 'list_pages') {
+          for (const listedPage of context.getPages()) {
+            const status = control.describe(listedPage.targetId);
+            if (status) {
+              response.appendResponseLine(
+                `Page ${listedPage.id} is ${status}.`,
+              );
+            }
+          }
+        }
       }
     } catch (err) {
       signal.throwIfAborted();

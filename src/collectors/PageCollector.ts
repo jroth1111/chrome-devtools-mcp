@@ -22,6 +22,7 @@ import {
   type WithSymbolId,
 } from '../utils/id.js';
 import {logger} from '../utils/logger.js';
+import {isPageHeld} from '../utils/tabControl.js';
 
 import {DEFAULT_MAX_NAVIGATION_SAVED} from './constants.js';
 
@@ -136,6 +137,9 @@ export class PageCollector<T> {
     const idGenerator = createIdGenerator();
 
     const listenerMap = listeners(value => {
+      if (isPageHeld(page)) {
+        return;
+      }
       const withId = value as WithSymbolId<T>;
       withId[stableIdSymbol] = idGenerator();
       this.storage[0].push(withId);

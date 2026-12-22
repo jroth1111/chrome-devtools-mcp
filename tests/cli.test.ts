@@ -59,6 +59,8 @@ describe('cli args parsing', () => {
     javascriptEvaluation: true,
     fileNavigations: true,
     backgroundNewPages: false,
+    sharedBrowser: false,
+    onePassword: false,
     redactNetworkHeaders: false,
     allowUnrestrictedPaths: false,
     filesystemRoot: DEFAULT_FILESYSTEM_ROOT,
