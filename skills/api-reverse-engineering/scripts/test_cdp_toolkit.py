@@ -132,6 +132,30 @@ SWEEP_HTML = """<!doctype html>
 </body></html>
 """
 
+# A signed-in page: every call needs the session cookie and the token, which is
+# written as a literal in the page's script.
+ORDERS_TOKEN = "Tok-9f8e7d6c5b4a"
+ORDERS_SESSION = "Sess-1a2b3c4d5e6f7a8b9c0d"
+ORDERS_HTML = """<!doctype html>
+<html><head><title>Orders</title><meta name="csrf-token" content="%s"></head>
+<body>
+<script>
+  var headers = {'content-type': 'application/json', 'x-csrf-token': '%s'};
+  function gql(name, query, variables) {
+    return fetch('/orders/graphql', {
+      method: 'POST', headers: headers,
+      body: JSON.stringify({operationName: name, query: query, variables: variables, extensions: {v: 1}})
+    }).then(function (r) { return r.json(); });
+  }
+  gql('GetOrders', 'query GetOrders($page: Int!) { orders(page: $page) { id currencyCode } }', {page: 2});
+  gql('SaveOrder', 'mutation SaveOrder { saveOrder { id } }', {});
+  fetch('/orders/api/profile', {headers: headers});
+  fetch('/orders/api/logout', {headers: headers});
+</script>
+</body></html>
+""" % (ORDERS_TOKEN, ORDERS_TOKEN)
+ORDERS_CALLS: list[str] = []
+
 SLOW_HTML = """<!doctype html>
 <html><head><title>Slow</title></head>
 <body>
@@ -182,6 +206,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, SWEEP_HTML.encode(), "text/html; charset=utf-8")
         elif path == "/slow.html":
             self._send(200, SLOW_HTML.encode(), "text/html; charset=utf-8")
+        elif path == "/orders.html":
+            self._send(200, ORDERS_HTML.encode(), "text/html; charset=utf-8")
+        elif path.startswith("/orders/api/"):
+            self._orders(path.rsplit("/", 1)[1], {"name": "Test"})
+        elif path == "/leave":
+            self.send_response(302)
+            self.send_header("Location", "http://localhost:%d/api/whoami" % self.server.server_address[1])
+            self.end_headers()
         elif path == "/api/items":
             self._send(200, json.dumps({"items": [{"id": 1}]}).encode(), "application/json")
         elif path == "/api/whoami":
@@ -233,10 +265,27 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"not found", "text/plain")
 
+    def _orders(self, name: str, payload: dict) -> None:
+        ORDERS_CALLS.append(name)
+        signed_in = f"sid={ORDERS_SESSION}" in self.headers.get("Cookie", "")
+        if not signed_in or self.headers.get("X-Csrf-Token") != ORDERS_TOKEN:
+            self._send(401, b'{"error": "sign in"}', "application/json")
+        else:
+            self._send(200, json.dumps(payload).encode(), "application/json")
+
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length)
         path = urlsplit(self.path).path
+        if path == "/orders/graphql":
+            request = json.loads(raw)
+            if request["operationName"] == "GetOrders":
+                # Fails unless the recorded variables and extensions are sent.
+                orders = [{"id": request["variables"]["page"] * 10 + request["extensions"]["v"], "currencyCode": "AUD"}]
+                self._orders("GetOrders", {"data": {"orders": orders}})
+            else:
+                self._orders(request["operationName"], {"data": {"saveOrder": {"id": 1}}})
+            return
         if path == "/dml/graphql.json":
             try:
                 request_payload = json.loads(raw.decode("utf-8") or "{}")
@@ -489,6 +538,135 @@ class CDPToolkitTests(unittest.TestCase):
 
             with self.assertRaises(ValueError):
                 cdp_toolkit.export_client(summary["har"], Path(td) / "bad", site="https://no-such.example")
+
+    def _capture_orders(self, td: str) -> tuple[Path, Path]:
+        host = urlsplit(self.base_url).hostname
+        state = Path(td) / "state.json"
+        state.write_text(
+            json.dumps(
+                {
+                    "cookies": [
+                        {"name": "sid", "value": ORDERS_SESSION, "domain": host, "path": "/", "httpOnly": True},
+                        {"name": "sid", "value": "other-site-secret", "domain": "example.com", "path": "/"},
+                    ],
+                    "origins": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out = Path(td) / "orders"
+        cdp_toolkit.capture_page(
+            self.base_url + "/orders.html",
+            out,
+            cdp_url=self.chrome.cdp_url,
+            wait_ms=900,
+            timeout=20,
+            storage_state=state,
+            storage_state_out=Path(td) / "saved.json",
+        )
+        return out, state
+
+    def test_signed_in_client_and_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out, state = self._capture_orders(td)
+            client_dir = Path(td) / "client"
+            exported = cdp_toolkit.export_client(out / "capture.har", client_dir, with_session=state)
+            self.assertEqual(
+                sorted(exported["endpoints"]),
+                [
+                    "get_orders_api_logout",
+                    "get_orders_api_profile",
+                    "post_orders_graphql_getorders",
+                    "post_orders_graphql_saveorder",
+                ],
+            )
+            self.assertGreaterEqual(exported["skipped_requests"], 1)
+            secrets_path = client_dir / "secrets.json"
+            secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+            self.assertEqual([c["value"] for c in secrets["cookies"]], [ORDERS_SESSION])
+            self.assertEqual(secrets["headers"]["x-csrf-token"], ORDERS_TOKEN)
+            self.assertEqual(secrets_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual((client_dir / ".gitignore").read_text(encoding="utf-8"), "secrets.json\n")
+            for name in ("api.json", "client.py", "secrets.template.json"):
+                text = (client_dir / name).read_text(encoding="utf-8")
+                self.assertNotIn(ORDERS_TOKEN, text)
+                self.assertNotIn(ORDERS_SESSION, text)
+
+            # Only the read-only endpoints are called.
+            ORDERS_CALLS.clear()
+            result = cdp_toolkit.verify_client(client_dir)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(sorted(ORDERS_CALLS), ["GetOrders", "profile"])
+            self.assertEqual((result["verified"], result["skipped"]), (2, 2), result)
+            cdp_toolkit.verify_client(client_dir, allow=["post_orders_graphql_saveorder"])
+            self.assertIn("SaveOrder", ORDERS_CALLS)
+            self.assertNotIn("logout", ORDERS_CALLS)
+            with self.assertRaises(ValueError):
+                cdp_toolkit.verify_client(client_dir, allow=["no_such_endpoint"])
+
+            # An ended session stops the check after the first refused call.
+            secrets["cookies"][0]["expires"] = 1
+            secrets_path.write_text(json.dumps(secrets), encoding="utf-8")
+            ORDERS_CALLS.clear()
+            ended = subprocess.run(
+                [sys.executable, str(HERE / "cdp_toolkit.py"), "verify-client", str(client_dir)],
+                text=True,
+                capture_output=True,
+                timeout=25,
+            )
+            self.assertEqual(ended.returncode, 1, ended.stderr)
+            self.assertEqual(len(ORDERS_CALLS), 1)
+            self.assertIn("missing, expired", ended.stdout)
+            self.assertNotIn(ORDERS_TOKEN, ended.stdout)
+
+            # A redirect to another site must not take the session along.
+            spec = importlib.util.spec_from_file_location("orders_client", client_dir / "client.py")
+            assert spec and spec.loader
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.ENDPOINTS["leave"] = {"method": "GET", "path": "/leave"}
+            with self.assertRaisesRegex(module.SessionError, "Redirected to"):
+                module.call("leave")
+
+    def test_redacted_copies_hold_no_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out, _state = self._capture_orders(td)
+            self.assertIn(ORDERS_TOKEN, (out / "capture.har").read_text(encoding="utf-8"))
+            for path in (out / "redacted").iterdir():
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn(ORDERS_TOKEN, text, path.name)
+                self.assertNotIn(ORDERS_SESSION, text, path.name)
+            har = (out / "redacted" / "capture.har").read_text(encoding="utf-8")
+            self.assertIn("currencyCode", har)
+            self.assertIn("AUD", har)
+            for state_path in (out / "storage-state.json", Path(td) / "saved.json"):
+                self.assertEqual(state_path.stat().st_mode & 0o777, 0o600)
+
+    def test_read_only_rules(self) -> None:
+        def reason(method: str, path: str = "/x", query: dict | None = None, body: object = None, op: str | None = None):
+            return cdp_toolkit._why_not_read_only(
+                {"method": method, "path": path, "query": query or {}, "requestBody": body, "operationName": op}
+            )
+
+        for path in ("/api/orders", "/settings", "/address", "/api/resets-list", "/payments"):
+            self.assertIsNone(reason("GET", path), path)
+        for path in ("/logout", "/api/deleteOrder/3", "/api/sign-out", "/api/order_cancel"):
+            self.assertIsNotNone(reason("GET", path), path)
+        self.assertIsNotNone(reason("GET", "/api", {"action": "deleteItem"}))
+        self.assertIsNotNone(reason("PUT"))
+        self.assertIsNotNone(reason("POST", body={"a": 1}))
+        for document, safe in (
+            ("query A { a }", True),
+            ("{ a }", True),
+            ('query A { a(text: "mutation {") } # mutation', True),
+            ("fragment F on T { a } query A { ...F }", True),
+            ("mutation A { a }", False),
+            ("query A { a } mutation B { b }", False),
+            ("subscription A { a }", False),
+            ("query A { a", False),
+        ):
+            self.assertEqual(reason("POST", body={"query": document}, op="A") is None, safe, document)
+        self.assertIsNotNone(reason("POST", body={"extensions": {"persistedQuery": {}}}, op="A"))
 
     def test_evidence_manifest_redaction_expectations_and_negative(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -926,6 +1104,7 @@ class CDPToolkitTests(unittest.TestCase):
                     "search_sources",
                     "run_hook",
                     "export_client",
+                    "verify_client",
                     "graphql_sdl",
                 }
                 <= tool_names

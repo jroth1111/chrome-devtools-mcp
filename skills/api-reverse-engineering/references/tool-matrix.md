@@ -11,9 +11,9 @@ Baseline targets used for every run:
 
 | Tool | Mechanism | Observed on bookings | Observed on payments | Output size | Best for | Main trap |
 |---|---|---|---|---|---|---|
-| **cdp_toolkit.py** (unified) | Stdlib CDP capture + breakpoint hooks + source search + snapshot + deterministic SDL + client export + boundary redaction + storage-state auth + WebSocket/SSE + sweep/crawl + manifest verify/diff/conformance; CLI + MCP (14 tools) | 13/13 headless-Chrome + 6/6 helper tests; BDC HAR: 16 rows, 43 queries -> 9,816 B SDL | BDC HAR: 30 payoutDetails, 12 payout months | HAR + capture.json + SDL + records + sources + manifest/redacted + optional storage state + client | One dependency-free combined toolkit | HTTP/WebSocket/SSE via CDP; no auth refresh; requires Chrome/Chromium |
+| **cdp_toolkit.py** (unified) | Stdlib CDP capture + breakpoint hooks + source search + snapshot + deterministic SDL + client export with session and live check + boundary redaction + storage-state auth + WebSocket/SSE + sweep/crawl + manifest verify/diff/conformance; CLI + MCP (15 tools) | 16/16 headless-Chrome + 7/7 helper tests; BDC HAR: 16 rows, 43 queries -> 9,816 B SDL | BDC HAR: 30 payoutDetails, 12 payout months | HAR + capture.json + SDL + records + sources + manifest/redacted + optional storage state + client | One dependency-free combined toolkit | HTTP/WebSocket/SSE via CDP; no auth refresh; requires Chrome/Chromium |
 | **chrome-devtools-mcp** | CDP via official MCP server (38 tools) | 16 rows from req 47; 11,938 B; 3-page run 26.50 s | 30 payoutDetails; 12 months after `LAST_YEAR` toggle; full flow 36.80 s | Exact body files + parsed JSON | Default clean wire capture and scripted extraction | `responseFilePath` not named in main skill; pending requests; fixed sleeps |
-| **rever-browser** | Rust/Servo browser with built-in network store; 194 tools; `revb` CLI | 16 rows; 11,938 B body; 22,464 B wrapper; 19.09 s incl. 12 s sleep | 30 + 12; 7,975 B and 5,560 B; 33.45 s incl. 24 s sleeps | HAR 287,579 B; 3 Python clients | All-in-one capture, HAR, client export | Six `bp_*` tools broken; `revb skill` ENOENT; request-list limit |
+| **rever-browser** (historical; use `cdp_toolkit.py export-client`) | Rust/Servo browser with built-in network store; 194 tools; `revb` CLI | 16 rows; 11,938 B body; 22,464 B wrapper; 19.09 s incl. 12 s sleep | 30 + 12; 7,975 B and 5,560 B; 33.45 s incl. 24 s sleeps | HAR 287,579 B; 3 Python clients | All-in-one capture, HAR, client export | Six `bp_*` tools broken; `revb skill` ENOENT; request-list limit |
 | **api-reverse-engineer** | MV3 extension hooks `fetch`/XHR in page MAIN world; GraphQL preset | 51 rows; 322,658 B; `searchReservations` x2; all 200 | `paymentOverviewPropertyDetailsPayoutQuery` x1; `PayoutHistoryByDateRange` x1 | JSONL 322 KB; responses 39 KB | Passive compact GraphQL capture | Redacts any key containing `code`; leaks `ses` in URL |
 | **mcp-chrome** | MV3 extension + native bridge; debugger network capture | 31 requests; 8 GraphQL; 11,938 B body; 13,114 ms window | 33 requests; 15 GraphQL; 7,975 B + 5,608 B; 4,035 ms window | 496,036 B / 501,301 B | One-window capture with bodies, no polling | Heavy native-host setup; URL-pattern validation; `needResponseBody:true` required |
 | **Wirebrowser** | Electron + its own Chrome; CDP + request interceptor; 11 MCP tools | 21 rows; 4,214 B list; 19,667 B request incl. 11,938 B body | 30 payoutDetails; 20 `onPbb`; 20 payoutRelations; 24.1 s | ~20 KB per request | Live source search and runtime introspection | Interceptor blocks by default; navigate timed out 30 s; no MCP `continue_all` |
@@ -35,9 +35,12 @@ Baseline targets used for every run:
 
 ## Selection heuristics
 
+Only chrome-devtools-mcp and `cdp_toolkit.py` come ready. Check for any other
+tool with `command -v`, and ask before installing one.
+
 1. **Want one stdlib CLI/MCP combining capture, source search, hooks, snapshot, SDL, records, client export, auth handoff, sweep/crawl, and evidence/diff/conformance gates:** `cdp_toolkit.py`.
 2. **Need exact response bodies and repeatable automation:** chrome-devtools-mcp.
-3. **Need one tool that also exports HAR/clients and you can sign in once:** rever-browser.
+3. **Need a HAR or a working client from a signed-in page:** `cdp_toolkit.py capture`, `export-client --with-session`, then `verify-client`.
 4. **Already clicking through the app and want only GraphQL traffic:** api-reverse-engineer (fix redaction).
 5. **Want one blocking call that returns the whole capture window:** mcp-chrome.
 6. **Need to find the code that builds/signs a request:** Wirebrowser source search (or `cdp_toolkit.py search-sources`).

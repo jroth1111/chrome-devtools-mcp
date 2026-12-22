@@ -5,12 +5,12 @@ projects. They turn the control-layer rules into repeatable checks:
 
 | Script | Job | Stolen from |
 |---|---|---|
-| `redact.py` | Boundary-aware credential redaction that preserves `currencyCode`, `countryCode`, `propertyCountryCode`, `statusCode`. | api-reverse-engineer's fail-closed recursive redaction, fixing its substring-`code` bug. |
+| `redact.py` | Boundary-aware credential redaction that preserves `currencyCode`, `countryCode`, `propertyCountryCode`, `statusCode`; also removes tokens inside page scripts and HTML. | api-reverse-engineer's fail-closed recursive redaction, fixing its substring-`code` bug. |
 | `extract_network.py` | Universal record extractor for HAR, ghostwire JSON, mcp-chrome JSON, api-reverse-engineer JSONL, and raw bodies; counts and verifies arrays. | rever-browser HAR/body store, mcp-chrome capture schema, ghostwire network schema, spectral operation pairing. |
 | `har_replay.py` | Replays a HAR on localhost with origin rewriting and GraphQL `operationName` routing so tools can be compared on identical responses after auth expires. | rever-browser HAR import, Wirebrowser local replay workflow. |
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured query documents + response values; no LLM key. | spectral's deterministic GraphQL analyzer (TypeRegistry -> SDL), stdlib reimplementation. |
 | `capture_tools.py` | Evidence manifest verification (SHA-256/size/checks), capture diffing (operations/endpoints/fields/schema/counts), strict replay conformance (JSON/GraphQL incl. mutation POSTs). | breakinggood capture/mock, spectral verification, HAR replay. |
-| `cdp_toolkit.py` | Combined CLI + MCP server: CDP capture -> HAR + bodies + SDL + records + sources + manifest/redacted, live source search/window, page snapshot, breakpoint hooks (args + return), client export, redaction, storage-state auth handoff + session rotation, WebSocket/SSE, paginated sweep, resumable crawl, verify/diff/conformance. | chrome-devtools-mcp/rever/mcp-chrome capture, ghostwire breakpoint hooks, Wirebrowser source search, Browser.RE snapshot, spectral SDL, rever client export, ARE redaction fix, Playwright storage state, reverseloom resumable crawl. |
+| `cdp_toolkit.py` | Combined CLI + MCP server: CDP capture -> HAR + bodies + SDL + records + sources + manifest/redacted, live source search/window, page snapshot, breakpoint hooks (args + return), client export with session and live check, redaction, storage-state auth handoff + session rotation, WebSocket/SSE, paginated sweep, resumable crawl, verify/diff/conformance. | chrome-devtools-mcp/rever/mcp-chrome capture, ghostwire breakpoint hooks, Wirebrowser source search, Browser.RE snapshot, spectral SDL, rever client export, ARE redaction fix, Playwright storage state, reverseloom resumable crawl. |
 | `test_toolkit.py` | Self-contained unittest suite: redaction preservation, all capture adapters, count-mismatch and malformed-query negatives, HAR replay routing/404s, manifest verify/diff/conformance negatives. | distilled from the dogfood assertions for the helpers above. |
 | `test_cdp_toolkit.py` | End-to-end headless-Chrome suite for `cdp_toolkit.py`: capture/SDL/records/sources, source search/window, snapshot, hook args+return, generated client, MCP server, storage-state auth, WebSocket/SSE, expectations/manifest, sweep, crawl, plus negatives. | distilled from the combined toolkit behavior. |
 
@@ -18,8 +18,8 @@ projects. They turn the control-layer rules into repeatable checks:
  packages are required.
 
 ```bash
-python3 test_toolkit.py -v       # 6 helper tests, stdlib only
-python3 test_cdp_toolkit.py -v   # 13 end-to-end tests, needs Chrome/Chromium
+python3 test_toolkit.py -v       # 7 helper tests, stdlib only
+python3 test_cdp_toolkit.py -v   # 16 end-to-end tests, needs Chrome/Chromium
 ```
 
 ## redact.py
@@ -201,12 +201,13 @@ python3 cdp_toolkit.py verify /tmp/capture
 python3 cdp_toolkit.py diff /tmp/baseline/capture.json /tmp/current/capture.json --fail-on-change
 python3 cdp_toolkit.py conformance /tmp/capture/capture.har --strict
 
-# Client generation (rever mechanism + boundary redaction)
-python3 cdp_toolkit.py export-client baseline/bookings.har /tmp/client \
-  --site https://admin.booking.com
+# Client generation, signed in, then a live check with read-only calls
+python3 cdp_toolkit.py export-client /tmp/capture/capture.har /tmp/client \
+  --site https://admin.booking.com --with-session /tmp/state.json
+python3 cdp_toolkit.py verify-client /tmp/client
 
-# MCP stdio server (14 tools: capture, sweep, crawl, verify, diff, conformance,
-# sources, snapshot, hook, export, extract, sdl, ...)
+# MCP stdio server (15 tools: capture, sweep, crawl, verify, diff, conformance,
+# sources, snapshot, hook, export, verify-client, extract, sdl, ...)
 python3 cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
 ```
 
@@ -220,7 +221,8 @@ redacted files and verification checks), and `redacted/` copies. Optional
 (cookies + localStorage). `sweep` writes per-page captures plus
 `combined-<operation>.jsonl` and `manifest.json`; `crawl` writes per-URL
 captures plus `crawl-state.json`.
-`export-client` writes `api.json`, `client.py`, and `secrets.template.json`;
+`export-client` writes `api.json`, `client.py`, `secrets.template.json` and
+`.gitignore`, plus `secrets.json` (owner-only) with `--with-session`;
 URLs, headers, query values and bodies are redacted with `redact.py`
 (`currencyCode` preserved).
 
@@ -235,13 +237,14 @@ URLs, headers, query values and bodies are redacted with `redact.py`
   operation `{"data":{}}`, unknown GET 404.
 - `redact.py`: `currencyCode`/`countryCode`/`propertyCountryCode` preserved;
    `code`, headers, and `ses=` redacted; input not mutated.
-- `test_toolkit.py`: 6/6 tests pass (`test_extract_adapters`,
+- `test_toolkit.py`: 7/7 tests pass (`test_extract_adapters`,
   `test_extract_har_and_negative_expect`, `test_graphql_sdl_and_malformed`,
   `test_har_replay_routing_and_negatives`,
   `test_manifest_verify_diff_and_conformance`,
-  `test_redact_preserves_business_codes`), including red negatives
+  `test_redact_preserves_business_codes`,
+  `test_redact_literals_and_known_values`), including red negatives
   (tampered manifest file, duplicate-operation replay mismatch, count diff).
-- `test_cdp_toolkit.py`: 13/13 tests pass (`test_list_pages_and_negative`,
+- `test_cdp_toolkit.py`: 16/16 tests pass (`test_list_pages_and_negative`,
   `test_capture_har_sdl_records_and_sources`,
   `test_storage_state_extra_headers_and_session_rotation`,
   `test_evidence_manifest_redaction_expectations_and_negative`,
@@ -251,7 +254,8 @@ URLs, headers, query values and bodies are redacted with `redact.py`
   `test_crawl_resume_and_failure`,
   `test_live_source_search_and_window`, `test_snapshot_page`,
   `test_hook_captures_args_and_return`, `test_export_client`,
-  `test_mcp_server`), including unreachable URL, missing script/line,
+  `test_signed_in_client_and_verify`, `test_read_only_rules`,
+  `test_redacted_copies_hold_no_credentials`, `test_mcp_server`), including unreachable URL, missing script/line,
   non-function hook, no-call hook, no-capture site, unknown MCP tool,
   bad storage state, missing operation timeout, sweep total mismatch,
   and unreachable crawl URL negatives.
@@ -263,5 +267,4 @@ URLs, headers, query values and bodies are redacted with `redact.py`
   `searchReservations` 16, `paymentOverviewPropertyDetailsPayoutQuery` 30,
   `PayoutHistoryByDateRange` 12; `bookings.har` -> 10 endpoints, `ses`
   redacted, no token in `api.json`.
-- Test timings after the gap-closure edits: `test_toolkit.py` 6 tests in
-  3.457 s; `test_cdp_toolkit.py` 13 tests in 17.202 s; CLI smoke in 4.76 s.
+- Both test files together take under a minute.

@@ -22,6 +22,8 @@ const itemSummarySchema = zod.object({
 });
 
 const itemSchema = zod.object({
+  id: zod.string().optional(),
+  version: zod.number().optional(),
   title: zod.string(),
   urls: urlsSchema,
   fields: zod

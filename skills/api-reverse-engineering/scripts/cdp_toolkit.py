@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import importlib.util
 import itertools
 import json
 import os
@@ -854,6 +855,13 @@ def _session_tokens(entries: dict[str, dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _write_private(path: Path, text: str) -> None:
+    """Write a file that holds credentials so that only the user can read it."""
+    path.unlink(missing_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
 def _redact_har_doc(doc: dict[str, Any]) -> dict[str, Any]:
     out = json.loads(json.dumps(doc, ensure_ascii=False))
     entries = out.get("log", {}).get("entries") if isinstance(out.get("log"), dict) else None
@@ -1451,22 +1459,33 @@ def capture_page(
             state = _capture_storage_state(client)
             state_path = Path(storage_state_out)
             state_path.parent.mkdir(parents=True, exist_ok=True)
-            state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_private(state_path, json.dumps(state, ensure_ascii=False, indent=2))
             storage_state_written = str(state_path)
             raw_state_path = out / "storage-state.json"
-            raw_state_path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            _write_private(raw_state_path, json.dumps(state, ensure_ascii=False, indent=2))
 
-        # Redacted copies + evidence manifest.
+        # Redacted copies + evidence manifest. A credential in a header can also
+        # be written in a script or a response, so its value is removed everywhere.
+        known_secrets = redact.secret_values([har_doc, capture_doc, extra_headers or {}])
+        if storage_state is not None:
+            known_secrets |= redact.secret_values(load_storage_state(storage_state))
+        if storage_state_written:
+            known_secrets |= redact.secret_values(state)
+        secret_pattern = redact.secret_pattern(known_secrets)
         redacted_dir = out / "redacted"
         redacted_dir.mkdir(exist_ok=True)
         (redacted_dir / "capture.json").write_text(
-            json.dumps(_redact_capture_doc(capture_doc), ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(redact.scrub(_redact_capture_doc(capture_doc), secret_pattern), ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
         (redacted_dir / "capture.har").write_text(
-            json.dumps(_redact_har_doc(har_doc), ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(redact.scrub(_redact_har_doc(har_doc), secret_pattern), ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
         if gql_summary.get("query_count", 0) > 0:
-            (redacted_dir / "schema.graphql").write_text(redact.redact_text(sdl), encoding="utf-8")
+            (redacted_dir / "schema.graphql").write_text(
+                redact.scrub(redact.redact_text(sdl), secret_pattern), encoding="utf-8"
+            )
         for op_name, summary in record_summaries.items():
             records_path = summary.get("records_path")
             if not isinstance(records_path, str):
@@ -1480,14 +1499,31 @@ def capture_page(
             slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", op_name).strip("-") or "operation"
             with (redacted_dir / f"records-{slug}.jsonl").open("w", encoding="utf-8") as handle:
                 for row in rows:
-                    handle.write(json.dumps(redact.redact_obj(row), ensure_ascii=False) + "\n")
+                    handle.write(
+                        json.dumps(redact.scrub(redact.redact_obj(row), secret_pattern), ensure_ascii=False) + "\n"
+                    )
         if storage_state_written:
             state = json.loads((out / "storage-state.json").read_text(encoding="utf-8"))
             (redacted_dir / "storage-state.json").write_text(
-                json.dumps(_redact_storage_state(state), ensure_ascii=False, indent=2), encoding="utf-8"
+                json.dumps(redact.scrub(_redact_storage_state(state), secret_pattern), ensure_ascii=False, indent=2),
+                encoding="utf-8",
             )
 
         checks: list[dict[str, Any]] = []
+        if secret_pattern is not None:
+            leaking = [
+                path.name
+                for path in sorted(redacted_dir.iterdir())
+                if path.is_file() and secret_pattern.search(path.read_text(encoding="utf-8"))
+            ]
+            if leaking:
+                checks.append(
+                    {
+                        "name": "redacted_copies",
+                        "ok": False,
+                        "detail": f"a credential is still in redacted/: {', '.join(leaking)}",
+                    }
+                )
         actual_counts: dict[str, int] = {}
         for op_name, expected_count in expectations.items():
             summary = record_summaries.get(op_name) or {}
@@ -1737,9 +1773,14 @@ def sweep_capture(
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
         redacted_dir = out / "redacted"
         redacted_dir.mkdir(exist_ok=True)
+        known_secrets: set[str] = set()
+        for path in out.rglob("capture.har"):
+            if path.parent.name != "redacted":
+                known_secrets |= redact.secret_values(json.loads(path.read_text(encoding="utf-8")))
+        secret_pattern = redact.secret_pattern(known_secrets)
         with (redacted_dir / f"combined-{slug}.jsonl").open("w", encoding="utf-8") as handle:
             for row in combined:
-                handle.write(json.dumps(redact.redact_obj(row), ensure_ascii=False) + "\n")
+                handle.write(json.dumps(redact.scrub(redact.redact_obj(row), secret_pattern), ensure_ascii=False) + "\n")
         checks: list[dict[str, Any]] = []
         if expected_total is not None:
             checks.append(
@@ -2418,28 +2459,213 @@ def _origin(url: str) -> str:
     return f"{parts.scheme}://{parts.netloc}"
 
 
-def _load_har_headers(path: Path) -> list[dict[str, Any]]:
+def _load_har_entries(path: Path) -> list[dict[str, Any]]:
+    """Request headers and resource type of each HAR entry, in file order."""
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return []
-    entries = doc.get("log", {}).get("entries") if isinstance(doc, dict) else None
+    log_doc = doc.get("log") if isinstance(doc, dict) else None
+    entries = log_doc.get("entries") if isinstance(log_doc, dict) else None
     if not isinstance(entries, list):
         return []
-    out = []
+    out: list[dict[str, Any]] = []
     for entry in entries:
-        if not isinstance(entry, dict):
-            continue
+        entry = entry if isinstance(entry, dict) else {}
         request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+        response = entry.get("response") if isinstance(entry.get("response"), dict) else {}
+        content = response.get("content") if isinstance(response.get("content"), dict) else {}
         headers = request.get("headers") if isinstance(request.get("headers"), list) else []
         out.append(
             {
-                str(h.get("name")): str(h.get("value"))
-                for h in headers
-                if isinstance(h, dict) and h.get("name") is not None
+                "headers": {
+                    str(h.get("name")): str(h.get("value"))
+                    for h in headers
+                    if isinstance(h, dict) and h.get("name") is not None
+                },
+                "resourceType": str(entry.get("_resourceType") or "").lower(),
+                "mimeType": str(content.get("mimeType") or "").lower(),
             }
         )
     return out
+
+
+_STATIC_MIME_RE = re.compile(r"^(?:text/(?:html|css|javascript)|image/|font/|audio/|video/|application/(?:x-)?(?:javascript|font))")
+_STATIC_PATH_RE = re.compile(r"\.(?:html?|m?js|css|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|mp4|webm)$", re.IGNORECASE)
+
+
+def _is_api_call(capture: extract_network.Capture, entry: dict[str, Any]) -> bool:
+    """Whether a captured request is an API call rather than a page or its files."""
+    method = capture.method.upper()
+    if method == "OPTIONS" or entry.get("resourceType") in {"websocket", "eventsource"}:
+        return False
+    if method != "GET" or capture.operation_name or capture.response_json is not None:
+        return True
+    if entry.get("resourceType") in {"xhr", "fetch"}:
+        return True
+    if _STATIC_MIME_RE.match(entry.get("mimeType") or ""):
+        return False
+    return not _STATIC_PATH_RE.search(urllib.parse.urlsplit(capture.url).path)
+
+
+_CLIENT_TEMPLATE = r'''#!/usr/bin/env python3
+"""Generated by cdp_toolkit.export_client. Stdlib only."""
+from __future__ import annotations
+
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE_URL = __BASE_URL__
+
+ENDPOINTS = __ENDPOINTS__
+
+_SECRETS_PATH = Path(__file__).with_name('secrets.json')
+_PLACEHOLDERS = ('', 'REPLACE_ME', '[REDACTED]')
+
+
+class SessionError(RuntimeError):
+    """The website did not accept the session or token."""
+
+
+def _origin(url):
+    parts = urllib.parse.urlsplit(url)
+    return f'{parts.scheme}://{parts.netloc}'.lower()
+
+
+class _SameSiteRedirect(urllib.request.HTTPRedirectHandler):
+    """Never send the session to another website."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _origin(newurl) != _origin(BASE_URL):
+            raise SessionError(f'Redirected to {_origin(newurl)}, so the session may have ended. Nothing was sent there.')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_SameSiteRedirect)
+
+
+def _load_secrets():
+    try:
+        return json.loads(_SECRETS_PATH.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return {}
+
+
+def _cookie_header(cookies, path):
+    base = urllib.parse.urlsplit(BASE_URL)
+    host = (base.hostname or '').lower()
+    secure = base.scheme == 'https' or host in ('localhost', '127.0.0.1', '::1')
+    pairs = []
+    for cookie in cookies or []:
+        domain = str(cookie.get('domain') or host).lower()
+        if domain.startswith('.'):
+            matches = host == domain[1:] or host.endswith(domain)
+        else:
+            matches = host == domain
+        scope = cookie.get('path') or '/'
+        in_path = path == scope or path.startswith(scope if scope.endswith('/') else scope + '/')
+        expires = float(cookie.get('expires') or 0)
+        expired = 0 < expires <= time.time()
+        if cookie.get('value') in _PLACEHOLDERS or not matches or not in_path or expired:
+            continue
+        if cookie.get('secure') and not secure:
+            continue
+        pairs.append(f"{cookie['name']}={cookie['value']}")
+    return '; '.join(pairs)
+
+
+def _body(name, *, query=None, variables=None):
+    """The recorded GraphQL request, with the given parts replaced."""
+    body = dict(ENDPOINTS[name]['requestBody'])
+    if query is not None:
+        body['query'] = query
+    if variables is not None:
+        body['variables'] = variables
+    return body
+
+
+def call(name, *, query_params=None, body=None, headers=None, timeout=20):
+    ep = ENDPOINTS[name]
+    params = dict(ep.get('query') or {})
+    params.update(query_params or {})
+    secrets = _load_secrets()
+    for key, value in (secrets.get('query') or {}).items():
+        if params.get(key) == '[REDACTED]' and value not in _PLACEHOLDERS:
+            params[key] = value
+    url = BASE_URL.rstrip('/') + ep['path']
+    pairs = [(k, v) for k, v in params.items() if v is not None and v != '[REDACTED]']
+    if pairs:
+        url += '?' + urllib.parse.urlencode(pairs, doseq=True)
+    merged = {key.lower(): value for key, value in (ep.get('headers') or {}).items()}
+    for key, value in (secrets.get('headers') or {}).items():
+        if value not in _PLACEHOLDERS:
+            merged[key.lower()] = value
+    cookies = _cookie_header(secrets.get('cookies'), ep['path'])
+    if cookies:
+        merged['cookie'] = cookies
+    merged.update({key.lower(): value for key, value in (headers or {}).items()})
+    merged = {k: v for k, v in merged.items() if '[REDACTED]' not in v and '%5BREDACTED%5D' not in v}
+    data = None
+    if body is not None:
+        is_json = isinstance(body, (dict, list))
+        text = json.dumps(body) if is_json else str(body)
+        if '[REDACTED]' in text or '%5BREDACTED%5D' in text:
+            raise ValueError(f'{name}: a private value was removed from the recorded body. Pass the full body.')
+        data = text.encode('utf-8')
+        is_json = is_json or text.lstrip().startswith(('{', '['))
+        merged.setdefault('content-type', 'application/json' if is_json else 'application/x-www-form-urlencoded')
+    req = urllib.request.Request(url, data=data, headers=merged, method=ep['method'])
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            ctype = resp.headers.get('content-type', '')
+    except urllib.error.HTTPError as error:
+        if error.code not in (401, 403):
+            raise
+        raise SessionError(
+            f"{ep['method']} {ep['path']} returned HTTP {error.code}. The session or token in "
+            'secrets.json is missing, expired or not allowed to do this.'
+        ) from None
+    if not raw:
+        return None
+    text = raw.decode('utf-8', errors='replace')
+    return json.loads(text) if 'json' in ctype or text.lstrip().startswith(('{', '[')) else text
+
+
+def list_endpoints():
+    return sorted(ENDPOINTS)
+
+
+__FUNCTIONS__
+if __name__ == '__main__':
+    if len(sys.argv) < 2 or sys.argv[1] == '--list':
+        print('\n'.join(list_endpoints()))
+        raise SystemExit(0)
+    endpoint = sys.argv[1]
+    if endpoint not in ENDPOINTS:
+        raise SystemExit(f'unknown endpoint: {endpoint}')
+    try:
+        print(json.dumps(globals()[endpoint](), ensure_ascii=False, indent=2))
+    except (SessionError, ValueError) as error:
+        raise SystemExit(str(error))
+'''
+
+
+def _session_cookies(storage_state: str | Path | dict[str, Any], base_url: str) -> list[dict[str, Any]]:
+    """The cookies in a saved session that a browser would send to *base_url*."""
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    cookies, _origins = load_storage_state(storage_state)
+    selected = []
+    for cookie in cookies:
+        domain = str(cookie.get("domain") or urllib.parse.urlsplit(cookie.get("url", "")).hostname or "").lower()
+        if host == domain.lstrip(".") or (domain.startswith(".") and host.endswith(domain)):
+            selected.append(cookie)
+    return selected
 
 
 def export_client(
@@ -2447,57 +2673,69 @@ def export_client(
     out_dir: str | Path,
     *,
     site: str | None = None,
+    with_session: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Turn a HAR/capture into ``api.json`` + stdlib ``client.py``."""
+    """Turn a HAR/capture into ``api.json`` + stdlib ``client.py``.
+
+    With *with_session* (a saved storage state), ``secrets.json`` is also
+    written, holding this site's cookies and the captured header and query
+    credentials, so that the client works on a signed-in site.
+    """
     source = Path(har_path)
     captures = extract_network.load_captures(source)
     if not captures:
         raise ValueError(f"no captures in {source}")
-    header_list = _load_har_headers(source)
+    entries = _load_har_entries(source)
 
-    def capture_origin(capture: extract_network.Capture) -> str:
-        return _origin(capture.url)
+    def entry_of(capture: extract_network.Capture) -> dict[str, Any]:
+        return entries[capture.index] if capture.index < len(entries) else {}
 
-    candidates = [c for c in captures if capture_origin(c)]
+    captures = [c for c in captures if _origin(c.url)]
+    if not captures:
+        raise ValueError(f"no absolute URLs in {source}")
     if site:
-        wanted = _origin(site) or site.rstrip("/")
-        captures = [c for c in captures if c.url.startswith(wanted)]
+        base_url = _origin(site) or f"https://{site.strip('/')}"
+        captures = [c for c in captures if _origin(c.url) == base_url]
         if not captures:
             raise ValueError(f"no captures for site {site!r}")
-    else:
+    total = len(captures)
+    captures = [c for c in captures if _is_api_call(c, entry_of(c))] or captures
+    if not site:
         counts: dict[str, int] = defaultdict(int)
-        for capture in candidates:
-            counts[capture_origin(capture)] += 1
-        if not counts:
-            raise ValueError(f"no absolute URLs in {source}")
-        wanted = max(counts, key=counts.get)
-        captures = [c for c in captures if capture_origin(c) == wanted]
+        for capture in captures:
+            counts[_origin(capture.url)] += 1
+        base_url = max(counts, key=lambda origin: counts[origin])
+        captures = [c for c in captures if _origin(c.url) == base_url]
 
-    base_url = _origin(site) if site else wanted
     endpoint_map: dict[str, dict[str, Any]] = {}
-    secrets_headers: dict[str, str] = {}
-    secrets_query: dict[str, str] = {}
-    for idx, capture in enumerate(captures):
+    secret_headers: dict[str, str] = {}
+    secret_query: dict[str, str] = {}
+    cookie_names: dict[str, None] = {}
+    for capture in captures:
         parsed = urllib.parse.urlsplit(capture.url)
         method = capture.method.upper()
         operation = capture.operation_name
-        key_suffix = f" {operation}" if operation else ""
-        group_key = f"{method} {parsed.path}{key_suffix}"
         query: dict[str, Any] = {}
         for name, value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
             if redact.is_sensitive_key(name):
-                query[name] = "[REDACTED]"
-                secrets_query[name] = "REPLACE_ME"
+                query[name] = redact.REDACTED
+                secret_query[name] = value
+            elif name in query:
+                previous = query[name]
+                query[name] = [*(previous if isinstance(previous, list) else [previous]), value]
             else:
                 query[name] = value
-        raw_headers = header_list[idx] if idx < len(header_list) else {}
         headers: dict[str, str] = {}
-        for name, value in raw_headers.items():
-            if name.lower() in {"host", "content-length", "connection", "accept-encoding"}:
+        for name, value in entry_of(capture).get("headers", {}).items():
+            lowered = name.lower()
+            if name.startswith(":") or lowered in {"host", "content-length", "connection", "accept-encoding"}:
                 continue
-            if redact.is_sensitive_key(name):
-                headers[name] = "[REDACTED]"
-                secrets_headers[name] = "REPLACE_ME"
+            if lowered == "cookie":
+                for part in value.split(";"):
+                    cookie_names[part.partition("=")[0].strip()] = None
+            elif redact.is_sensitive_key(name):
+                headers[name] = redact.REDACTED
+                secret_headers[name] = value
             else:
                 headers[name] = redact.redact_string(value)
         name = _slug(f"{method} {parsed.path} {operation or ''}")
@@ -2506,10 +2744,7 @@ def export_client(
             response_keys: list[str] = []
             if isinstance(capture.response_json, dict):
                 data = capture.response_json.get("data")
-                if isinstance(data, dict):
-                    response_keys = list(data.keys())
-                else:
-                    response_keys = list(capture.response_json.keys())
+                response_keys = list((data if isinstance(data, dict) else capture.response_json).keys())
             body = capture.request_json if capture.request_json is not None else capture.request_body
             if body is not None:
                 body = redact.redact_obj(body)
@@ -2523,17 +2758,22 @@ def export_client(
                 "operationName": operation,
                 "requestBody": body,
                 "responseKeys": response_keys,
+                "responseIsJson": capture.response_json is not None,
                 "calls": 0,
                 "status": capture.status,
             }
             endpoint_map[name] = endpoint
         endpoint["calls"] += 1
-        if not endpoint.get("query") and query:
+        if not endpoint["query"] and query:
             endpoint["query"] = query
-        if not endpoint.get("headers") and headers:
+        if not endpoint["headers"] and headers:
             endpoint["headers"] = headers
 
-    endpoints = list(endpoint_map.values())
+    # The same credential can be written in a recorded query or body.
+    pattern = redact.secret_pattern(
+        redact.secret_values([{"name": k, "value": v} for k, v in {**secret_query, **secret_headers}.items()])
+    )
+    endpoints = redact.scrub(list(endpoint_map.values()), pattern)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     api_doc = {
@@ -2544,118 +2784,191 @@ def export_client(
         "endpoints": endpoints,
     }
     (out / "api.json").write_text(json.dumps(api_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-    secrets_doc = {"headers": secrets_headers, "query": secrets_query}
-    (out / "secrets.template.json").write_text(
-        json.dumps(secrets_doc, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    host = urllib.parse.urlsplit(base_url).hostname
+    template = {
+        "headers": {name: "REPLACE_ME" for name in secret_headers},
+        "query": {name: "REPLACE_ME" for name in secret_query},
+        "cookies": [
+            {"name": name, "value": "REPLACE_ME", "domain": host, "path": "/"}
+            for name in (cookie_names or {"SESSION_COOKIE_NAME": None})
+        ],
+    }
+    (out / "secrets.template.json").write_text(json.dumps(template, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    lines: list[str] = [
-        "#!/usr/bin/env python3",
-        '"""Generated by cdp_toolkit.export_client. Stdlib only."""',
-        "from __future__ import annotations",
-        "",
-        "import json",
-        "import urllib.parse",
-        "import urllib.request",
-        "from pathlib import Path",
-        "",
-        f"BASE_URL = {base_url!r}",
-        "",
-        f"ENDPOINTS = {({e['name']: {k: e[k] for k in ('method', 'path', 'query', 'headers', 'operationName', 'requestBody')} for e in endpoints})!r}",
-        "",
-        "_SECRETS_PATH = Path(__file__).with_name('secrets.json')",
-        "",
-        "",
-        "def _load_secrets():",
-        "    try:",
-        "        return json.loads(_SECRETS_PATH.read_text(encoding='utf-8'))",
-        "    except (OSError, json.JSONDecodeError):",
-        "        return {}",
-        "",
-        "",
-        "def call(name, *, query_params=None, body=None, headers=None, timeout=20):",
-        "    ep = ENDPOINTS[name]",
-        "    params = dict(ep.get('query') or {})",
-        "    params.update(query_params or {})",
-        "    secrets = _load_secrets()",
-        "    for key, value in (secrets.get('query') or {}).items():",
-        "        if key in params and params[key] == '[REDACTED]':",
-        "            params[key] = value",
-        "    url = BASE_URL.rstrip('/') + ep['path']",
-        "    pairs = [(k, v) for k, v in params.items() if v is not None and v != '[REDACTED]']",
-        "    if pairs:",
-        "        url += '?' + urllib.parse.urlencode(pairs, doseq=True)",
-        "    merged_headers = dict(ep.get('headers') or {})",
-        "    merged_headers.update(headers or {})",
-        "    for key, value in (secrets.get('headers') or {}).items():",
-        "        if merged_headers.get(key) == '[REDACTED]' or key not in merged_headers:",
-        "            merged_headers[key] = value",
-        "    data = None",
-        "    if body is not None:",
-        "        if isinstance(body, (dict, list)):",
-        "            data = json.dumps(body).encode('utf-8')",
-        "        else:",
-        "            data = str(body).encode('utf-8')",
-        "        merged_headers.setdefault('Content-Type', 'application/json')",
-        "    req = urllib.request.Request(url, data=data, headers=merged_headers, method=ep['method'])",
-        "    with urllib.request.urlopen(req, timeout=timeout) as resp:",
-        "        raw = resp.read()",
-        "        if not raw:",
-        "            return None",
-        "        text = raw.decode('utf-8', errors='replace')",
-        "        ctype = resp.headers.get('content-type', '')",
-        "        return json.loads(text) if 'json' in ctype or text.lstrip().startswith(('{', '[')) else text",
-        "",
-        "",
-        "def list_endpoints():",
-        "    return sorted(ENDPOINTS)",
-        "",
-    ]
+    # secrets.json holds a live session, so it must never be committed.
+    gitignore = out / ".gitignore"
+    ignored = gitignore.read_text(encoding="utf-8") if gitignore.exists() else ""
+    if "secrets.json" not in ignored.splitlines():
+        gitignore.write_text(ignored + ("\n" if ignored and not ignored.endswith("\n") else "") + "secrets.json\n", encoding="utf-8")
+
+    secrets_path = out / "secrets.json"
+    session_cookies: list[dict[str, Any]] = []
+    if with_session is not None:
+        session_cookies = _session_cookies(with_session, base_url)
+        try:
+            secrets = json.loads(secrets_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            secrets = {}
+        for group, values in (("headers", secret_headers), ("query", secret_query)):
+            fresh = {name: value for name, value in values.items() if value not in ("", redact.REDACTED)}
+            secrets[group] = {**(secrets.get(group) or {}), **fresh}
+        secrets["cookies"] = session_cookies
+        _write_private(secrets_path, json.dumps(secrets, ensure_ascii=False, indent=2))
+
+    fields = ("method", "path", "query", "headers", "operationName", "requestBody")
+    functions: list[str] = []
     for ep in endpoints:
-        fn_name = ep["name"]
+        name = ep["name"]
         params = ["query_params=None", "headers=None", "timeout=20"]
         body_expr = "None"
-        if ep["operationName"]:
-            params.insert(0, "query=None")
-            params.insert(1, "variables=None")
-            body_expr = (
-                "{'operationName': "
-                + repr(ep["operationName"])
-                + ", 'query': query or "
-                + repr((ep.get("requestBody") or {}).get("query", "") if isinstance(ep.get("requestBody"), dict) else "")
-                + ", 'variables': variables or {}}"
-            )
+        if ep["operationName"] and isinstance(ep["requestBody"], dict):
+            params = ["query=None", "variables=None", *params]
+            body_expr = f"_body({name!r}, query=query, variables=variables)"
         elif ep["requestBody"] is not None:
-            params.insert(0, "body=None")
-            body_expr = "body if body is not None else " + repr(ep["requestBody"])
-        signature = ", ".join(["*"] + params)
-        lines.append(f"def {fn_name}({signature}):")
-        lines.append(f"    return call({fn_name!r}, body={body_expr}, query_params=query_params, headers=headers, timeout=timeout)")
-        lines.append("")
-        lines.append("")
-    lines.extend(
-        [
-            "if __name__ == '__main__':",
-            "    import sys",
-            "    if len(sys.argv) < 2 or sys.argv[1] == '--list':",
-            "        print('\\n'.join(list_endpoints()))",
-            "        raise SystemExit(0)",
-            "    endpoint = sys.argv[1]",
-            "    if endpoint not in ENDPOINTS:",
-            "        raise SystemExit(f'unknown endpoint: {endpoint}')",
-            "    print(json.dumps(call(endpoint), ensure_ascii=False, indent=2))",
-        ]
-    )
+            params = ["body=None", *params]
+            body_expr = f"body if body is not None else ENDPOINTS[{name!r}]['requestBody']"
+        functions.append(
+            f"def {name}(*, {', '.join(params)}):\n"
+            f"    return call({name!r}, body={body_expr}, query_params=query_params, headers=headers, timeout=timeout)\n\n"
+        )
+    # One pass, so that captured text cannot be taken for a placeholder.
+    parts = {
+        "__BASE_URL__": repr(base_url),
+        "__ENDPOINTS__": repr({e["name"]: {k: e[k] for k in fields} for e in endpoints}),
+        "__FUNCTIONS__": "\n".join(functions),
+    }
     client_path = out / "client.py"
-    client_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    client_path.write_text(
+        re.sub("|".join(parts), lambda match: parts[match[0]], _CLIENT_TEMPLATE), encoding="utf-8"
+    )
     return {
         "out_dir": str(out),
         "base_url": base_url,
         "endpoint_count": len(endpoints),
         "endpoints": [e["name"] for e in endpoints],
+        "skipped_requests": total - len(captures),
         "api_json": str(out / "api.json"),
         "client_py": str(client_path),
         "secrets_template": str(out / "secrets.template.json"),
+        "secrets_json": str(secrets_path) if with_session is not None else None,
+        "session_cookies": len(session_cookies),
+    }
+
+
+_CHANGING_WORD_RE = re.compile(
+    r"(?<![a-z])(?:log-?_?out|sign-?_?out|logoff|delete|remove|destroy|cancel|unsubscribe|revoke|confirm|approve"
+    r"|accept|reject|decline|purchase|pay|reset|disable|enable|deactivate|activate|create|update|submit|save|send|add|set)(?![a-z])"
+)
+
+
+def _is_graphql_query(document: str) -> bool:
+    """Whether a GraphQL document contains queries only."""
+    text = re.sub(r'"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*', " ", document)
+    depth = 0
+    top = ""
+    for char in text:
+        if char in "{(":
+            top += char if depth == 0 else ""
+            depth += 1
+        elif char in "})":
+            depth -= 1
+        elif depth == 0:
+            top += char
+    if depth != 0 or re.search(r"\b(?:mutation|subscription)\b", top):
+        return False
+    return top.lstrip().startswith("{") or re.search(r"\bquery\b", top) is not None
+
+
+def _why_not_read_only(endpoint: dict[str, Any]) -> str | None:
+    """Why calling *endpoint* could change something, or None when it only reads."""
+    body = endpoint.get("requestBody")
+    query = endpoint.get("query") or {}
+    document = body.get("query") if isinstance(body, dict) else query.get("query")
+    if endpoint["method"] in ("GET", "HEAD"):
+        if endpoint.get("operationName") and isinstance(document, str) and not _is_graphql_query(document):
+            return "it is not a GraphQL query"
+        words = re.sub(r"([a-z])([A-Z])", r"\1 \2", " ".join([endpoint["path"], *map(str, query)])).lower()
+        action = " ".join(str(v) for k, v in query.items() if k.lower() in ("action", "do", "cmd", "op", "method"))
+        match = _CHANGING_WORD_RE.search(words + " " + re.sub(r"([a-z])([A-Z])", r"\1 \2", action).lower())
+        return f"its address contains {match[0]!r}, so it may change something" if match else None
+    if endpoint["method"] == "POST" and endpoint.get("operationName") and isinstance(document, str):
+        return None if _is_graphql_query(document) else "it is not a GraphQL query"
+    return f"{endpoint['method']} may change something"
+
+
+def verify_client(
+    client_dir: str | Path, *, allow: list[str] | None = None, timeout: float = 20.0
+) -> dict[str, Any]:
+    """Call the read-only endpoints of a generated client on the live site.
+
+    Every other endpoint is skipped unless its name is in *allow*. The result
+    holds no response data and no credentials.
+    """
+    client_dir = Path(client_dir)
+    api = json.loads((client_dir / "api.json").read_text(encoding="utf-8"))
+    endpoints = api["endpoints"]
+    allowed = set(allow or [])
+    unknown = allowed - {e["name"] for e in endpoints}
+    if unknown:
+        raise ValueError(f"unknown endpoint: {', '.join(sorted(unknown))}")
+    spec = importlib.util.spec_from_file_location("generated_client", client_dir / "client.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    write_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = write_bytecode
+
+    results: list[dict[str, Any]] = []
+    refused = False
+    for endpoint in endpoints:
+        name = endpoint["name"]
+
+        def add(status: str, detail: str = "") -> None:
+            results.append({"name": name, "status": status, "detail": detail})
+
+        reason = None if name in allowed else _why_not_read_only(endpoint)
+        if reason is None and isinstance(endpoint.get("status"), int) and endpoint["status"] >= 400:
+            reason = f"the recorded call failed too (HTTP {endpoint['status']})"
+        if reason is None and refused:
+            reason = "an earlier call was refused, so the session needs to be renewed first"
+        if reason is not None:
+            add("skipped", reason)
+            continue
+        try:
+            response = getattr(module, name)(timeout=timeout)
+        except module.SessionError as error:
+            refused = "HTTP 403" not in str(error)
+            add("failed", str(error))
+            continue
+        except urllib.error.HTTPError as error:
+            add("failed", f"HTTP {error.code}")
+            continue
+        except Exception as error:
+            add("failed", f"{type(error).__name__}: {redact.redact_string(str(error))}")
+            continue
+        if endpoint.get("responseIsJson") and isinstance(response, str):
+            add("failed", "got a web page or text instead of JSON, so the session may have ended")
+        elif isinstance(response, dict) and endpoint.get("operationName") and response.get("errors"):
+            add("failed", "the response has GraphQL errors")
+        else:
+            data = response.get("data") if isinstance(response, dict) else None
+            keys = data if isinstance(data, dict) else response if isinstance(response, dict) else {}
+            missing = [key for key in endpoint.get("responseKeys") or [] if key not in keys]
+            if missing:
+                add("failed", f"missing from the response: {', '.join(missing)}")
+            else:
+                add("ok")
+    tally = {status: sum(r["status"] == status for r in results) for status in ("ok", "failed", "skipped")}
+    return {
+        "ok": tally["ok"] > 0 and tally["failed"] == 0,
+        "base_url": api["baseUrl"],
+        "verified": tally["ok"],
+        "failed": tally["failed"],
+        "skipped": tally["skipped"],
+        "endpoints": results,
+        **({} if tally["ok"] or tally["failed"] else {"detail": "no endpoint could be checked safely"}),
     }
 
 
@@ -2846,14 +3159,27 @@ def _mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "export_client",
-            "description": "Generate api.json + stdlib client.py from a HAR or capture file.",
+            "description": "Generate api.json + stdlib client.py from a HAR or capture file. For a signed-in site, with_session is a saved storage state: secrets.json is then written with this site's cookies and captured tokens.",
             "inputSchema": schema(
                 {
                     "har_path": {"type": "string"},
                     "out_dir": {"type": "string"},
                     "site": {"type": "string"},
+                    "with_session": {"type": "string"},
                 },
                 ["har_path", "out_dir"],
+            ),
+        },
+        {
+            "name": "verify_client",
+            "description": "Call a generated client's read-only endpoints on the live site and compare the responses with the recorded shape. Endpoints that may change something are skipped unless named in allow.",
+            "inputSchema": schema(
+                {
+                    "client_dir": {"type": "string"},
+                    "allow": {"type": "array", "items": {"type": "string"}},
+                    "timeout": {"type": "number", "default": 20},
+                },
+                ["client_dir"],
             ),
         },
         {
@@ -2982,7 +3308,11 @@ def _mcp_call(name: str, args: dict[str, Any], default_cdp: str | None) -> Any:
             target_url=args.get("target_url"),
         )
     if name == "export_client":
-        return export_client(args["har_path"], args["out_dir"], site=args.get("site"))
+        return export_client(
+            args["har_path"], args["out_dir"], site=args.get("site"), with_session=args.get("with_session")
+        )
+    if name == "verify_client":
+        return verify_client(args["client_dir"], allow=args.get("allow"), timeout=args.get("timeout", 20.0))
     if name == "extract_records":
         captures = extract_network.load_captures(args["path"])
         summary, rows = extract_network.extract_records(
@@ -3193,6 +3523,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("har_path")
     p.add_argument("out_dir")
     p.add_argument("--site")
+    p.add_argument(
+        "--with-session",
+        metavar="STATE.json",
+        help="Saved storage state; writes secrets.json with this site's cookies and captured tokens.",
+    )
+
+    p = sub.add_parser("verify-client", help="Call a generated client's read-only endpoints on the live site.")
+    p.add_argument("client_dir")
+    p.add_argument("--allow", action="append", metavar="NAME", help="Also call this endpoint, which may change something.")
+    p.add_argument("--timeout", type=float, default=20.0)
 
     p = sub.add_parser("mcp", help="Run MCP stdio server.")
     p.add_argument("--cdp", help="Default CDP endpoint for browser tools.")
@@ -3336,9 +3676,13 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == "export-client":
-            result = export_client(args.har_path, args.out_dir, site=args.site)
+            result = export_client(args.har_path, args.out_dir, site=args.site, with_session=args.with_session)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "verify-client":
+            result = verify_client(args.client_dir, allow=args.allow, timeout=args.timeout)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["ok"] else 1
         if args.command == "mcp":
             return serve_mcp(args.cdp)
     except Exception as exc:

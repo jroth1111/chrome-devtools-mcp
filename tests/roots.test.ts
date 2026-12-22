@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {describe, it} from 'node:test';
-import {pathToFileURL} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import sinon from 'sinon';
 
 import type {McpContext} from '../src/McpContext.js';
@@ -243,8 +243,12 @@ describe('McpContext path validation escaping', () => {
     stubMissingPaths(filePath, path.dirname(filePath));
     const canonicalPath = await resolveCanonicalPath(filePath);
 
+    const folders = context
+      .roots()
+      .map(root => escapeForLog(fileURLToPath(root.uri)))
+      .join(', ');
     await assert.rejects(context.validatePath(filePath), {
-      message: `Access denied: path ${escapeForLog(filePath)} (canonical: ${escapeForLog(canonicalPath)}) is not within any of the configured workspace roots.`,
+      message: `Access denied: path ${escapeForLog(filePath)} (canonical: ${escapeForLog(canonicalPath)}) is not within any of the configured workspace roots. Allowed folders: ${folders}.`,
     });
   });
 

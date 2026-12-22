@@ -1,4 +1,8 @@
-# rever-browser
+# rever-browser (historical)
+
+> Not part of the current workflow. `cdp_toolkit.py export-client` and
+> `verify-client` replace it. Kept for its measurements and the source of the
+> client-export idea.
 
 Rust/Servo desktop browser that records every request its tabs make. `revb` is
 the CLI to drive tabs, inspect captured traffic, export HAR/clients, and search

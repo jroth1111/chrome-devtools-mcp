@@ -1,23 +1,38 @@
 # chrome-devtools-mcp
 
-Official Chrome DevTools MCP server (v1.17.0, 38 tools) driving Chrome over CDP.
+Chrome DevTools MCP server driving Chrome over CDP. The timings below come from
+the official v1.17.0 (38 tools). This fork adds the shared-Chrome, hand-off,
+write-blocking and 1Password tools.
 No extension, no injected page script, no LLM. This is the default wire
 extraction tool.
 
 ## Setup
 
+**Shared signed-in Chrome (recommended).** Start Chrome with a dedicated profile
+and `--remote-debugging-port=9222`, then run this fork's server with:
+
 ```sh
-# MCP server (normal mode; --slim omits network tools and the skill says it
-# does not apply to --slim)
+chrome-devtools-mcp --browserUrl=http://127.0.0.1:9222 --sharedBrowser --onePassword
+```
+
+`--onePassword` is optional and needs the `op` CLI. Sign-in, tabs and write
+blocking: "Shared signed-in Chrome" in `../SKILL.md`. If the tools
+`hand_off_to_user` and `set_write_blocking` are missing, the official server is
+running, not this fork.
+
+**Official server with its own profile:**
+
+```sh
+# normal mode; --slim omits network tools
 npx chrome-devtools-mcp@latest \
   --userDataDir=/path/to/profile \
   --headless
 ```
 
-Use a persistent `--userDataDir` already signed in to the target site, or seed
+Without shared Chrome, use a persistent `--userDataDir` already signed in to the target site, or seed
 the profile's cookies. The server exposes `list_pages`, `navigate_page`,
 `wait_for`, `list_network_requests`, `get_network_request`, `evaluate_script`,
-`take_snapshot`, and 32 more.
+`take_snapshot`, and more.
 
 ## Capture sequence
 
@@ -55,9 +70,14 @@ the profile's cookies. The server exposes `list_pages`, `navigate_page`,
    {"tool":"get_network_request","arguments":{
      "pageId":1,
      "reqid":47,
-     "responseFilePath":"/tmp/capture/searchReservations.network-response"
+     "responseFilePath":"/path/to/project/capture/searchReservations.network-response"
    }}
    ```
+
+   Save to the project folder or the system temp folder
+   (`python3 -c "import tempfile; print(tempfile.gettempdir())"`). Other
+   folders are refused, and on macOS that includes `/tmp`; the error lists the
+   allowed ones. Bodies can hold private data, so keep them out of git.
 
    The parameter is **`responseFilePath`** (the main skill's `filePath` advice
    is about large tool outputs, not this call). `get_network_request` returns

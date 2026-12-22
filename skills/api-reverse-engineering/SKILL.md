@@ -13,10 +13,16 @@ metadata:
 **Goal:** obtain the exact wire payloads, normalize the records, and prove the
 record count. Do not scrape rendered DOM when the app already fetches JSON.
 
+**Ready to use:** chrome-devtools-mcp (default) and `scripts/cdp_toolkit.py`.
+Together they cover sign-in, capture, export and a checked client; see
+"Shared Chrome, start to finish" in `references/happy-paths.md`. Every other
+tool below is a separate install. Check with `command -v <tool>` first, and do
+not install one without asking the user.
+
 This skill is the control layer distilled from 12 dogfooded projects (eight
 integrated tools + four static primitives) and three source-verified top
-projects (reverseloom, AutomatiQ, breakinggood). The default is Chrome DevTools
-MCP; switch tools only for the specific advantage listed below. Details for
+projects (reverseloom, AutomatiQ, breakinggood). Switch from the default only
+for the specific advantage listed below. Details for
 each tool live in `references/`; verbatim copies of the upstream
 skills/control docs are vendored under `upstream/` (index:
 `upstream/README.md`), and the effective upstream source is vendored under
@@ -38,6 +44,13 @@ With the server flag `--sharedBrowser`:
   call `wait_for_user` until they give the page back. Never ask for or type a
   password or one-time code. Nothing on the page is recorded meanwhile. If the
   user presses "Stop agent", stop.
+- **Rejected password:** stop after one. `fill_from_1password` refuses that
+  password on that site for 30 minutes, for every agent, unless the item is
+  edited. Ask the user; more attempts can lock the account.
+- **Saving files:** only the project folder and the system temp folder are
+  allowed (`python3 -c "import tempfile; print(tempfile.gettempdir())"`). On
+  macOS that is not `/tmp`. A refusal lists the allowed folders. The toolkit
+  can write anywhere.
 - **Tabs:** open your own with `new_page`. A tab another agent used in the last
   15 minutes is refused, by the toolkit too. The toolkit does not claim tabs.
 - **Exploring:** call `set_write_blocking` with `enabled: true` before clicking
@@ -57,7 +70,6 @@ With the server flag `--sharedBrowser`:
 |---|---|---|
 | Combined capture + source search + hook + snapshot + client export + auth/sweep/crawl/verify/diff/conformance, stdlib only | **scripts/cdp_toolkit.py** | One CLI/MCP server; no extension or eight-tool install; steals the best mechanism from each tool. |
 | Clean wire capture; exact response bodies; scriptable extraction | **chrome-devtools-mcp** (default) | Direct CDP, no redaction, `get_network_request` saves exact body. |
-| All-in-one browser: capture + inspect + HAR + Python client | **rever-browser** | Built-in network store and `export_client`; no extension. |
 | Passive, compact GraphQL JSONL while you click the app | **api-reverse-engineer** | MAIN-world fetch/XHR hook; drops static noise; fix its redaction first. |
 | One-window capture with response bodies | **mcp-chrome** | `chrome_network_capture` with `needResponseBody: true`. |
 | Inspect source/live JS to find an operation or signing function | **Wirebrowser** | Sub-0.1 s source search; release its interceptor first. |
@@ -98,13 +110,23 @@ python3 scripts/cdp_toolkit.py conformance /tmp/capture/capture.har --strict
 python3 scripts/cdp_toolkit.py search-sources --cdp http://127.0.0.1:9222 <query>
 python3 scripts/cdp_toolkit.py snapshot --cdp http://127.0.0.1:9222
 python3 scripts/cdp_toolkit.py hook --cdp http://127.0.0.1:9222 --capture-return --trigger "window.__fn(1)" "window.__fn"
-python3 scripts/cdp_toolkit.py export-client baseline/bookings.har /tmp/client --site https://admin.booking.com
+python3 scripts/cdp_toolkit.py export-client /tmp/capture/capture.har /tmp/client --site https://admin.booking.com \
+  --with-session /tmp/state.out.json
+python3 scripts/cdp_toolkit.py verify-client /tmp/client
 python3 scripts/cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
 ```
 
+After every `export-client`, run `verify-client`. It calls the read-only
+endpoints on the live site and skips anything that could change data. Report a
+client as working only for endpoints marked `ok`; name the failed and skipped
+ones. `--allow NAME` also calls a skipped endpoint: only with the user's yes.
+`--with-session` puts that site's cookies and captured tokens in
+`secrets.json`. Treat that file and the saved state like passwords: never print,
+commit or share them, and delete them when they are no longer needed.
+
 Full command, MCP tool, output-schema, and limitation details:
 `references/cdp-toolkit.md`. End-to-end tests: `scripts/test_cdp_toolkit.py`
-(13 tests) and `scripts/test_toolkit.py` (6 tests).
+(16 tests) and `scripts/test_toolkit.py` (7 tests).
 
 ## Method rules worth stealing
 
@@ -147,12 +169,12 @@ examples: `scripts/README.md`.
 
 | Script | Use |
 |---|---|
-| `redact.py` | Boundary-aware redaction: redacts `ses`, tokens, cookies, `code`; preserves `currencyCode`/`countryCode`/`propertyCountryCode`/`statusCode`. |
+| `redact.py` | Boundary-aware redaction: redacts `ses`, tokens, cookies, `code`; preserves `currencyCode`/`countryCode`/`propertyCountryCode`/`statusCode`. Also covers tokens inside page scripts and HTML, JWTs and `Bearer` values. |
 | `extract_network.py` | Extract records from HAR, ghostwire JSON, mcp-chrome JSON, api-reverse-engineer JSONL, or raw body; reports `array_path`, counts, unique count, `totalRecords`; `--expect` fails on mismatch. |
 | `har_replay.py` | Replay a HAR on localhost with origin rewriting and GraphQL `operationName` routing; makes tools comparable after auth expires. |
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured queries + responses; no LLM key. |
 | `capture_tools.py` | Manifest hashing/verification, capture diffing, and strict replay conformance (JSON/GraphQL, including mutations); used by `cdp_toolkit.py`. |
-| `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export, redaction, storage-state auth, WebSocket/SSE, sweep, resumable crawl, verify/diff/conformance; CLI + MCP server (14 tools). |
+| `cdp_toolkit.py` | Combined CDP capture, live source search/window, snapshot, breakpoint hook, GraphQL SDL/records, client export and live check, redaction, storage-state auth, WebSocket/SSE, sweep, resumable crawl, verify/diff/conformance; CLI + MCP server (15 tools). |
 | `test_cdp_toolkit.py` | End-to-end headless-Chrome tests for `cdp_toolkit.py`, including negative cases. |
 
 Quick BDC baseline:
@@ -248,10 +270,6 @@ python3 scripts/graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
 - **Browser.RE Toolkit:** `SiteSnapshotter` is ~0.1 s, but `endpoints.json`
   collapses every GraphQL operation to `/dml/graphql.json`. TypeScript SDK and
   mock-server zip generation require `pwsh`; both failed without it.
-- **rever-browser:** `revb skill` failed ENOENT in the packaged build; read
-  `skills/rever/cli.md` from the repo. Six `bp_*` breakpoint tools are marked
-  nonfunctional. Since v0.3.5 outside agents can read cookies and storage
-  (unmasked) and replay requests; evaluate and crafted sends stay refused. `list_requests` has a default limit; paginate.
 - **API reverse engineering extension:** `api-reverse-engineer` is a Chrome MV3
   extension. Its `preset: graphql` filters to `/graphql` in the URL. Capture
   rows are JSONL with `request`, `response`, `duration_ms`.
@@ -266,16 +284,19 @@ python3 scripts/graphql_sdl.py baseline/bookings.har --out /tmp/bookings.graphql
   `capture.json` request bodies truncate at 6,000 chars (MCP `capture_site` HTML
   at 20,000); 403/503/Cloudflare challenges abort; repo mode executes untrusted
   code after a heuristic scan.
-- **Auth/redaction:** never leak `ses` or cookie values. `export_client` and
-  `scan_secrets` mask secrets; captured bodies and URLs can still hold tokens.
+- **Auth/redaction:** never leak `ses` or cookie values. Share only
+  `redacted/` copies, and check them first: redaction works from known values
+  and patterns, so an unusual token can still get through. Raw captures hold
+  tokens.
 
 ## References
 
-- `references/happy-paths.md` - shortest verified path for each of the 15 tools.
+- `references/happy-paths.md` - start-to-finish path, then the shortest path per tool.
 - `references/1password.md` - rules and steps for every 1Password action.
 - `references/tool-matrix.md` - ranked comparison, timings, output sizes.
 - `references/chrome-devtools-mcp.md` - default CDP workflow and tool params.
-- `references/rever-browser.md` - Rever CLI and export client.
+- `references/rever-browser.md` - historical; replaced by the toolkit's
+  `export-client`.
 - `references/api-reverse-engineer.md` - extension capture, JSONL schema,
   redaction fix.
 - `references/mcp-chrome.md` - debugger capture and URL-pattern gotchas.

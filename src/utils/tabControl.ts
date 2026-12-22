@@ -36,7 +36,7 @@ const tabStateSchema = zod.object({
 
 type TabState = zod.infer<typeof tabStateSchema>;
 
-function stateRoot(): string {
+export function stateRoot(): string {
   return (
     process.env['CHROME_DEVTOOLS_MCP_TAB_STATE_DIR'] ??
     path.join(os.homedir(), '.cache', 'chrome-devtools-mcp', 'tabs')

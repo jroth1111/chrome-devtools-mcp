@@ -18,7 +18,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
 
@@ -130,6 +130,43 @@ def redact_url(url: str) -> str:
     return _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, rebuilt)
 
 
+# A credential written as a literal in JavaScript or GraphQL, such as
+# {'x-csrf-token': 'abc123'}, headers["x-csrf-token"] = "abc123" or
+# setRequestHeader("x-csrf-token", "abc123").
+_LITERAL_RE = re.compile(
+    r"""(?<![\w$-])(\\*["'])?([A-Za-z_][\w.-]{1,60})(?(1)(?:\1\]?\s*[:=,])|\s*[:=])"""
+    r"""\s*(\\*["'`])([^"'`\\\n]{6,4096})\3"""
+)
+_TAG_RE = re.compile(r"<(?:meta|input)\b[^<>]{1,4096}>", re.IGNORECASE)
+_TAG_NAME_RE = re.compile(r"""\b(?:name|id|property)\s*=\s*\\*["']?([\w.:-]+)""", re.IGNORECASE)
+_TAG_VALUE_RE = re.compile(r"""(\b(?:content|value)\s*=\s*)(\\*["'])(.+?)\2""", re.IGNORECASE)
+_JWT_RE = re.compile(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*")
+_BEARER_RE = re.compile(r"\b(Bearer\s+)[\w.~+/=-]{8,}")
+
+
+def _redact_literal(match: re.Match[str]) -> str:
+    # A bare "code" is far more often a status than a credential in source.
+    if _norm_key(match[2]) == "code" or not is_sensitive_key(match[2]):
+        return match[0]
+    start, end = match.start(4) - match.start(), match.end(4) - match.start()
+    return match[0][:start] + REDACTED + match[0][end:]
+
+
+def _redact_tag(match: re.Match[str]) -> str:
+    tag = match[0]
+    if not any(is_sensitive_key(name) for name in _TAG_NAME_RE.findall(tag)):
+        return tag
+    return _TAG_VALUE_RE.sub(lambda m: m[1] + m[2] + REDACTED + m[2], tag)
+
+
+def _redact_embedded(text: str) -> str:
+    text = _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, text)
+    text = _LITERAL_RE.sub(_redact_literal, text)
+    text = _TAG_RE.sub(_redact_tag, text)
+    text = _JWT_RE.sub(REDACTED, text)
+    return _BEARER_RE.sub(r"\1" + REDACTED, text)
+
+
 def redact_string(value: str) -> str:
     """Redact credentials embedded in a plain string or URL."""
     if not isinstance(value, str) or not value:
@@ -138,7 +175,7 @@ def redact_string(value: str) -> str:
         return "Bearer " + REDACTED
     if value.startswith(("http://", "https://")):
         return redact_url(value)
-    return _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, value)
+    return _redact_embedded(value)
 
 
 def redact_obj(obj: Any) -> Any:
@@ -170,7 +207,91 @@ def redact_text(text: str) -> str:
             return json.dumps(redact_obj(json.loads(text)), ensure_ascii=False)
         except json.JSONDecodeError:
             pass
-    return _EMBEDDED_QUERY_RE.sub(r"\1" + REDACTED, text)
+    return _redact_embedded(text)
+
+
+# A single word or a short number is more likely an ordinary value than a
+# credential, and replacing it everywhere would damage unrelated data.
+_PLAIN_VALUE_RE = re.compile(r"[a-z]+|[A-Z_]+|[A-Z][a-z]+|\d{1,7}")
+
+
+def secret_values(obj: Any) -> set[str]:
+    """Collect the credential values in a capture, HAR or storage state."""
+    found: set[str] = set()
+
+    def add(key: str, value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        value = re.sub(r"^(?:Bearer|Basic|Token)\s+", "", value.strip(), flags=re.IGNORECASE)
+        norm = _norm_key(key)
+        if value in ("", REDACTED):
+            return
+        shortest = 16 if norm == "code" else 4 if norm.endswith(("password", "passwd")) else 6
+        if len(value) >= shortest and not _PLAIN_VALUE_RE.fullmatch(value):
+            found.add(value)
+
+    def add_cookies(header: str) -> None:
+        # Set-Cookie headers of one response can be joined with newlines.
+        for part in re.split(r"[;\n]", header):
+            name, separator, value = part.partition("=")
+            if separator and (is_sensitive_key(name) or len(value.strip()) >= 20):
+                add(name, value)
+
+    def add_pair(name: str, value: Any, *, private: bool = False) -> None:
+        if name.lower() in ("cookie", "set-cookie") and isinstance(value, str):
+            add_cookies(value)
+        elif private or is_sensitive_key(name):
+            add(name, value)
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            if isinstance(value.get("name"), str):
+                add_pair(value["name"], value.get("value"), private=value.get("httpOnly") is True)
+            for key, item in value.items():
+                add_pair(str(key), item)
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str):
+            if value.lstrip().startswith(("{", "[")):
+                try:
+                    walk(json.loads(value))
+                except json.JSONDecodeError:
+                    pass
+                return
+            query = value.partition("?")[2] if "://" in value[:16] else value
+            if "=" in query and len(query) < 65536 and not re.search(r"\s", query):
+                for name, item in parse_qsl(query):
+                    add_pair(name, item)
+
+    walk(obj)
+    return found
+
+
+def secret_pattern(values: set[str]) -> re.Pattern[str] | None:
+    """Match the values as they are, URL-encoded or escaped in JSON."""
+    variants: set[str] = set()
+    for value in values:
+        for form in (value, unquote(value)):
+            variants.update({form, quote(form, safe=""), quote_plus(form), json.dumps(form)[1:-1]})
+    variants = {item for item in variants if len(item) >= 4}
+    if not variants:
+        return None
+    return re.compile("|".join(re.escape(item) for item in sorted(variants, key=len, reverse=True)))
+
+
+def scrub(obj: Any, pattern: re.Pattern[str] | None) -> Any:
+    """Replace known credential values wherever they occur in the strings of *obj*."""
+    if pattern is None:
+        return obj
+    if isinstance(obj, dict):
+        return {key: scrub(value, pattern) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [scrub(item, pattern) for item in obj]
+    if isinstance(obj, str):
+        return pattern.sub(REDACTED, obj)
+    return obj
 
 
 def _iter_input_records(path: Path) -> list[tuple[str, Any]]:

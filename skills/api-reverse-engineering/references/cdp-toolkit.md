@@ -22,7 +22,7 @@ key, or third-party Python package.
 | Live script-source search + numbered window | Wirebrowser | `search_sources()`, `get_source_window()` via `Debugger.scriptParsed` + `Debugger.getScriptSource` |
 | One-shot page inventory (forms, links, storage, scripts, resources) | Browser.RE Toolkit | `snapshot_page()` via one `Runtime.evaluate` |
 | Deterministic GraphQL SDL inference | spectral's deterministic analyzer | `graphql_sdl.py`, wired into `capture` |
-| Generated Python client + HAR replay | rever-browser | `export_client()` writes `api.json`, `client.py`, `secrets.template.json` |
+| Generated Python client + HAR replay | rever-browser | `export_client()` writes `api.json`, `client.py`, `secrets.template.json`, `.gitignore`, and `secrets.json` with a session; `verify_client()` tries it live |
 | Boundary-aware redaction (fixes substring-`code` bug and URL `ses` leak) | api-reverse-engineer | `redact.py`; exported URLs, headers, query and body are redacted; `currencyCode` survives |
 | Playwright storage-state auth handoff + session-rotation detection | dogfood auth churn; Playwright convention | `capture_page(storage_state=..., storage_state_out=...)`; inject cookies + localStorage before navigation, save state, report `distinct_tokens` / `rotated` |
 | WebSocket + SSE capture | CDP `Network.webSocket*` / `Network.eventSourceMessageReceived` | `capture.json` `webSockets` / `eventSources`; manifest counts |
@@ -30,7 +30,7 @@ key, or third-party Python package.
 | Paginated sweep, dedupe, total reconciliation | Wirebrowser pagination + reverseloom row discipline | `sweep_capture()`: per-page captures, `step_js`, dedupe by `id_field`, `expected_total` check |
 | Resumable URL crawl with disk state | reverseloom `web-crawl` | `crawl_urls()`: `crawl-state.json`, skip completed URLs, retry failures |
 | Capture regression diff + strict replay conformance | breakinggood capture/mock + HAR replay/spectral verification | `diff_captures()` (operations, endpoints, fields, schema, counts); `replay_conformance()` (JSON/GraphQL including mutations) |
-| MCP stdio server | chrome-devtools-mcp, mcp-chrome | `cdp_toolkit.py mcp [--cdp URL]` exposes 14 tools |
+| MCP stdio server | chrome-devtools-mcp, mcp-chrome | `cdp_toolkit.py mcp [--cdp URL]` exposes 15 tools |
 
 ## CLI quick start
 
@@ -83,9 +83,10 @@ python3 cdp_toolkit.py hook --cdp http://127.0.0.1:9222 \
   --target-url https://admin.booking.com \
   --trigger "window.__myFn('probe')" "window.__myFn" --capture-return
 
-# Generate a client from an existing HAR/capture
-python3 cdp_toolkit.py export-client /tmp/bdc-dogfood/baseline/bookings.har \
-  /tmp/bdc-client --site https://admin.booking.com
+# Generate a signed-in client from a capture, then try it on the live site
+python3 cdp_toolkit.py export-client /tmp/bdc-capture/capture.har \
+  /tmp/bdc-client --site https://admin.booking.com --with-session /tmp/state.out.json
+python3 cdp_toolkit.py verify-client /tmp/bdc-client
 
 # MCP stdio server
 python3 cdp_toolkit.py mcp --cdp http://127.0.0.1:9222
@@ -135,7 +136,8 @@ hook = cdp_toolkit.run_hook(
     "http://127.0.0.1:9222", "window.__myFn", trigger="window.__myFn(1, 2)",
     capture_return=True,
 )
-client = cdp_toolkit.export_client("/tmp/bookings.har", "/tmp/client")
+client = cdp_toolkit.export_client("/tmp/bookings.har", "/tmp/client", with_session="/tmp/state.json")
+checked = cdp_toolkit.verify_client("/tmp/client")   # read-only calls
 ```
 
 ## MCP tools
@@ -154,7 +156,8 @@ client = cdp_toolkit.export_client("/tmp/bookings.har", "/tmp/client")
 - `get_source_window(cdp_url, url, line, col?, before?, after?, max_line_chars?, target_url?)`
 - `snapshot_page(cdp_url, target_url?)`
 - `run_hook(cdp_url, expression, trigger?, capture_return?, timeout?, target_url?)`
-- `export_client(har_path, out_dir, site?)`
+- `export_client(har_path, out_dir, site?, with_session?)`
+- `verify_client(client_dir, allow?, timeout?)`
 - `extract_records(path, operation?, array_path?, id_field?, expect?)`
 - `graphql_sdl(paths, operation?)`
 
@@ -187,7 +190,9 @@ also fail closed.
   and the verification block.
 - `redacted/` - redacted `capture.json`, `capture.har`, `schema.graphql`,
   `records-*.jsonl`, and `storage-state.json` when saved. Raw `ses` values
-  and cookie/localStorage secrets are replaced; business codes such as
+  and cookie/localStorage secrets are replaced, also inside page scripts and
+  HTML. Every secret value the capture knows is removed wherever it occurs, and
+  the `redacted_copies` check fails if one is left; business codes such as
   `currencyCode` survive.
 - `storage-state.json` - Playwright-compatible `{cookies, origins}` when
   `--save-storage-state` is used; raw file stays in the capture directory,
@@ -197,11 +202,34 @@ also fail closed.
   exceptions, session/WebSocket/SSE summaries, verification result and
   manifest path.
 
+## Generated client
+
+`export-client` writes one function per API call. Pages, scripts and images are
+left out and counted in `skipped_requests`.
+
+- **Sign-in:** `--with-session` takes a file from `--save-storage-state` and
+  writes `secrets.json` (owner-only, listed in `.gitignore`) with only that
+  site's cookies and the captured tokens. Without it, fill in a copy of
+  `secrets.template.json`.
+- **Session ended:** a 401 or 403 raises `SessionError`. Sign in, capture and
+  export again.
+- **Safety:** redirects to another site are blocked. A redacted placeholder is
+  never sent; a call whose recorded body had a private value removed raises
+  `ValueError` until you pass the body.
+
+`verify-client` calls each read-only endpoint once and reports `ok`, `failed` or
+`skipped` without response data. GET/HEAD and GraphQL queries count as
+read-only, except GETs whose address suggests a change (such as `delete` or
+`logout`). It stops calling after the session is refused. Exit code 1 means a
+call failed or nothing could be checked. `--allow NAME` calls a skipped endpoint
+too, so use it only if the user agreed. The read-only check is a careful guess: a
+site can still change something on a GET.
+
 ## Verification (run after last edit)
 
 ```bash
-python3 test_toolkit.py -v       # 6 helper tests
-python3 test_cdp_toolkit.py -v   # 13 end-to-end tests, headless Chrome
+python3 test_toolkit.py -v       # 7 helper tests
+python3 test_cdp_toolkit.py -v   # 16 end-to-end tests, headless Chrome
 ```
 
 `test_cdp_toolkit.py` starts a local HTTP fixture and headless Chrome, then
@@ -217,6 +245,9 @@ proves:
 - `export_client` produces an importable client that calls the live server,
   preserves `currencyCode`, redacts `ses` in query, URL and `:path` header, and
   rejects a site with no captures
+- signed-in client: works with `--with-session`, raises `SessionError` when the
+  session ends; `verify_client` calls reads and skips writes
+- redacted copies hold no known credential, including tokens in page scripts
 - evidence manifest: expected count 2 passes; tampering a record file or
   expecting 3 fails; redacted copies hide `ses` while preserving
   `currencyCode`; `--strict` raises on mismatch
@@ -257,9 +288,8 @@ BDC baseline check (offline HARs, no live auth needed):
 - `capture_page` waits for `Page.loadEventFired` plus a short network-idle
   window (bounded 3 s); long-polling/streaming pages need a larger `wait_ms` or
   a custom wait.
-- `export_client` generates stdlib `urllib` code and a `secrets.json` template;
-  it does not implement auth refresh. Fill secrets from the signed-in profile
-  or cookies, never commit them. Use `--storage-state` to inject a saved
+- `export_client` generates stdlib `urllib` code. It does not renew an ended
+  session or compute request signatures. Never commit `secrets.json`. Use `--storage-state` to inject a saved
   Playwright state, or `--save-storage-state` to hand cookies/localStorage to
   another tool; raw state files contain credentials.
 - `sweep` and `crawl` rely on the supplied `step_js`/`wait_ms` and stop rules;

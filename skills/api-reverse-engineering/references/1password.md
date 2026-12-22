@@ -30,7 +30,12 @@ Needs chrome-devtools-mcp with `--sharedBrowser --onePassword`.
    `submitUid` if the password is on the next page. Take a new snapshot.
 4. The same with `field: "password"`, then `"one-time code"` if asked. Both are
    submitted right away. Nothing is recorded meanwhile.
-5. Take a snapshot to confirm. If the form is still shown, retry at most once.
+5. Take a snapshot to confirm. If the form is still shown:
+   - **Password:** stop after one attempt and ask the user. The tool refuses the
+     same password on that site for 30 minutes, for every agent, unless the item
+     is edited. Do not go around this with `op` or by typing it: more attempts
+     can lock the account.
+   - **One-time code:** try once more with a new code at most, then ask.
 6. Before exploring, call `set_write_blocking` with `enabled: true`.
 
 Use `hand_off_to_user` for passkeys, CAPTCHAs, codes sent by SMS or email, or if

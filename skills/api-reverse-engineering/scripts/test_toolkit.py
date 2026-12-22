@@ -172,6 +172,33 @@ class ToolkitTests(unittest.TestCase):
         self.assertIn("currencyCode=AUD", url)
         self.assertIn("countryCode=AU", url)
 
+    def test_redact_literals_and_known_values(self) -> None:
+        for text in (
+            "{'x-csrf-token': 'abc-12345'}",
+            'headers["x-csrf-token"] = "abc-12345"',
+            'setRequestHeader("x-csrf-token", "abc-12345")',
+            '<meta name="csrf-token" content="abc-12345">',
+            '<input value="abc-12345" type="hidden" name="_csrf_token">',
+        ):
+            self.assertNotIn("abc-12345", redact.redact_text(text), text)
+        for text in ('{currencyCode:"AUD-AUD", code:"ERR_ABCDEF"}', '<meta name="author" content="abc-12345">'):
+            self.assertEqual(redact.redact_text(text), text)
+
+        values = redact.secret_values(
+            [
+                {"csrf": "tok-1234", "currencyCode": "AUDAUD", "password": "Password", "token": "string"},
+                {"name": "Set-Cookie", "value": "sid=abc-999; Path=/\ntheme=dark"},
+                "csrf_token=q%2Fw12%3D&a=1",
+            ]
+        )
+        self.assertEqual(values, {"tok-1234", "abc-999", "q/w12="})
+        pattern = redact.secret_pattern(values)
+        self.assertEqual(
+            redact.scrub({"tok-1234": ["a tok-1234", "q%2Fw12%3D", "AUDAUD"]}, pattern),
+            {"tok-1234": ["a [REDACTED]", "[REDACTED]", "AUDAUD"]},
+        )
+        self.assertIsNone(redact.secret_pattern(set()))
+
     def test_extract_har_and_negative_expect(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "fixture.har"

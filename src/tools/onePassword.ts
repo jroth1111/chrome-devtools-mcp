@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-import type {ElementHandle} from '../third_party/browser.js';
+import type {ElementHandle, Page} from '../third_party/browser.js';
 import {zod} from '../third_party/index.js';
 import {
   belongsToSite,
@@ -12,6 +12,10 @@ import {
   listLogins,
   siteOf,
 } from '../utils/onePassword.js';
+import {
+  assertNotRejected,
+  rememberRejectedLogin,
+} from '../utils/rejectedLogins.js';
 import {isPageHeld, setPageHeld} from '../utils/tabControl.js';
 
 import {ToolCategory} from './categories.js';
@@ -19,6 +23,7 @@ import {definePageTool, type PageToolFactory} from './ToolDefinition.js';
 import {FILL_FROM_1PASSWORD_TOOL_NAME} from './toolNames.js';
 
 const SETTLE_TIMEOUT_MS = 10_000;
+const NEXT_PAGE_MS = 1000;
 
 /** Waits until the form is gone. Returns false if the field is still shown. */
 async function waitUntilSubmitted(
@@ -38,6 +43,32 @@ async function waitUntilSubmitted(
     await new Promise(resolve => setTimeout(resolve, 200));
   }
   return false;
+}
+
+/**
+ * Whether the website shows a login form again, as many do in a new page after
+ * a wrong password. A form for a new password has more than one such field.
+ */
+async function showsLoginAgain(page: Page, site: string): Promise<boolean> {
+  await new Promise(resolve => setTimeout(resolve, NEXT_PAGE_MS));
+  const counts = await Promise.all(
+    page
+      .frames()
+      .filter(frame => belongsToSite([{href: frame.url()}], site))
+      .map(frame =>
+        Promise.race([
+          frame.evaluate(
+            () =>
+              [...document.querySelectorAll('input[type=password]')].filter(
+                element => element.checkVisibility(),
+              ).length,
+          ),
+          // A frame that does not answer must not hold up the tool.
+          new Promise<number>(resolve => setTimeout(resolve, 2000, 0)),
+        ]).catch(() => 0),
+      ),
+  );
+  return counts.reduce((sum, count) => sum + count, 0) === 1;
 }
 
 async function clearField(field: ElementHandle<Element>): Promise<void> {
@@ -94,7 +125,7 @@ export const fillFrom1Password: PageToolFactory = definePageTool(() => ({
   description:
     'Fills a username, password or one-time code from 1Password into the page without showing it to you, and submits passwords and codes right away. ' +
     'Use it only to sign in where the user asked you to. ' +
-    'Refuses if the website is not one saved in the 1Password item. ' +
+    'Refuses if the website is not one saved in the 1Password item, or if it has just rejected the password. ' +
     'Requests made meanwhile are not recorded and not blocked by set_write_blocking. ' +
     'The user may have to approve the request in 1Password.',
   annotations: {
@@ -161,6 +192,9 @@ export const fillFrom1Password: PageToolFactory = definePageTool(() => ({
         `The 1Password item "${item.title}" is not saved for ${site}. Do not work around this; ask the user.`,
       );
     }
+    if (field === 'password') {
+      assertNotRejected(item, site);
+    }
     const value = fieldValue(item, field);
     const isSecret = field !== 'username';
 
@@ -197,6 +231,12 @@ export const fillFrom1Password: PageToolFactory = definePageTool(() => ({
       if (isSecret) {
         isSubmitted = await waitUntilSubmitted(input, request.signal);
       }
+      if (field === 'password') {
+        isSubmitted &&= !(await showsLoginAgain(page, site));
+        if (!isSubmitted) {
+          rememberRejectedLogin(item, site);
+        }
+      }
       response.attachWaitForResult(result);
     } finally {
       if (isSecret) {
@@ -204,10 +244,17 @@ export const fillFrom1Password: PageToolFactory = definePageTool(() => ({
       }
       setPageHeld(page, wasHeld);
     }
+    if (isSubmitted) {
+      response.appendResponseLine(
+        `Filled the ${field} from "${item.title}". Take a new snapshot to see the result.`,
+      );
+      return;
+    }
     response.appendResponseLine(
-      isSubmitted
-        ? `Filled the ${field} from "${item.title}". Take a new snapshot to see the result.`
-        : `Filled and submitted the ${field} from "${item.title}", but the form is still shown, so the website may have rejected it. The field was cleared. Do not retry more than once, because accounts can get locked.`,
+      `Filled and submitted the ${field} from "${item.title}", but the form is still shown, so the website probably rejected it. The field was cleared. ` +
+        (field === 'password'
+          ? 'Do not try again, because accounts can get locked. Take a snapshot to read the reason, then ask the user to correct the item in 1Password or to sign in themselves.'
+          : 'Try once more with a new code at most, then ask the user.'),
     );
   },
 }));

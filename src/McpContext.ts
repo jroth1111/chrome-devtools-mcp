@@ -622,7 +622,7 @@ export class McpContext implements Context, BrowserlessContext {
 
     if (!allowed) {
       throw new Error(
-        `Access denied: path ${escapeForLog(filePath)} (canonical: ${escapeForLog(canonicalPath)}) is not within any of the configured workspace roots.`,
+        `Access denied: path ${escapeForLog(filePath)} (canonical: ${escapeForLog(canonicalPath)}) is not within any of the configured workspace roots. Allowed folders: ${roots.map(root => escapeForLog(fileUrlToPathWithPosixFallback(root.uri))).join(', ')}.`,
       );
     }
 
