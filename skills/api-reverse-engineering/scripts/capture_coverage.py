@@ -9,7 +9,8 @@ other and keeps every difference as an open item:
 - operations and endpoints: names written in the code vs calls observed;
 - lists: the server's own totals and "more" flags vs rows received;
 - scope: accounts/properties/... listed by the site vs the ones queried;
-- datasets: IDs that one response has and a matching one lacks;
+- datasets: IDs that one response, export or statement has and a matching one
+  lacks (id_links.py), also in plain JSON and CSV files;
 - pages that landed on a sign-in page, requests that never finished, answers
   that were empty, controls nobody opened, scripts that never loaded.
 
@@ -28,6 +29,8 @@ import urllib.parse
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
+
+import id_links
 
 SCHEMA = "cdp-toolkit-coverage/1"
 _ASSET = re.compile(r"\.(?:js|mjs|css|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|mp4|webm|wasm)$", re.I)
@@ -91,10 +94,12 @@ def find_captures(paths: Iterable[str | Path]) -> list[tuple[Path, str | None]]:
     for item in paths:
         root = Path(item)
         if root.is_file():
-            found.setdefault(root.resolve(), None)
+            doc = _loads(root.read_text(encoding="utf-8", errors="replace")) if root.suffix == ".json" else None
+            if isinstance(doc, dict) and isinstance(doc.get("requests"), list):
+                found.setdefault(root.resolve(), None)
             continue
         if not root.is_dir():
-            raise FileNotFoundError(f"no capture at {root}")
+            raise FileNotFoundError(f"nothing at {root}")
         for path in sorted(root.rglob("capture.json")):
             if "redacted" not in path.relative_to(root).parts:
                 found.setdefault(path.resolve(), None)
@@ -105,8 +110,6 @@ def find_captures(paths: Iterable[str | Path]) -> list[tuple[Path, str | None]]:
                 capture = (state_path.parent / "pages" / name / "capture.json").resolve()
                 if name and capture in found:
                     found[capture] = url
-    if not found:
-        raise FileNotFoundError("no capture.json found; give a capture, sweep or crawl directory")
     return list(found.items())
 
 
@@ -207,6 +210,7 @@ class _Rows:
         self.page_size: int | None = None
         self.last = 0
         self.pages = 0
+        self.counts_page = True
 
 
 def _normal_route(raw: str) -> tuple[str, str] | None:
@@ -237,8 +241,13 @@ def build_coverage(
     *,
     focus: str | None = None,
     skip: str | Path | dict[str, str] | None = None,
+    rules: str | Path | dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compare what the captures mention with what they contain.
+    """Compare what the captures mention with what they contain, and all data with each other.
+
+    paths may also hold plain JSON, JSON lines and CSV files; their IDs are
+    compared with each other and with the captured ones. rules says which IDs
+    must exist where and which gaps are fine, see id_links.check_rules.
 
     focus limits which names count as open (a case-insensitive regex); the
     rest are counted as out of focus, never dropped silently. skip maps a
@@ -252,7 +261,16 @@ def build_coverage(
             raise ValueError(f"skip entry {pattern!r} needs a reason")
         skips.append((re.compile(pattern, re.I), reason.strip()))
 
+    given = id_links.check_rules(json.loads(Path(rules).read_text(encoding="utf-8")) if isinstance(rules, (str, Path)) else rules)
+
+    paths = [Path(item) for item in paths]
     captures = find_captures(paths)
+    links = id_links.IdLinks()
+    own = [path for path, _url in captures] + [Path(item) for item in (skip, rules) if isinstance(item, (str, Path))]
+    for path in paths:
+        links.add_files(path, own)
+    if not captures and not links.files:
+        raise FileNotFoundError("no capture.json, JSON or CSV file found; give a capture, sweep, crawl or data directory")
     calls: dict[tuple[str, str], dict[str, Any]] = {}
     defined: dict[str, dict[str, Any]] = {}
     literals: dict[str, set[str]] = defaultdict(set)
@@ -325,6 +343,7 @@ def build_coverage(
                         if not part.get("data"):
                             continue
                     call["good"] += 1
+                    links.add_response(name, part)
                     for arg, value in _scalars(args):
                         if _ID_KEY.search(arg) and isinstance(value, (str, int)) and len(str(value)) >= 4:
                             arguments[key][arg].add(str(value))
@@ -353,6 +372,7 @@ def build_coverage(
                             state = rows.setdefault(group, _Rows())
                             state.ids.update(_row_id(row) for row in value)
                             state.total = total if total is not None else state.total
+                            state.counts_page = state.counts_page and total == len(value)
                             state.more, state.last, state.page_size = more, len(value), size
                             state.pages += 1
 
@@ -394,11 +414,11 @@ def build_coverage(
 
     items: list[dict[str, Any]] = []
 
-    def add(kind: str, name: str, status: str, why: str = "", next_step: str = "", closed: bool = False, **extra: Any) -> None:
+    def add(kind: str, name: str, status: str, why: str = "", next_step: str = "", closed: bool = False, reason: str | None = None, **extra: Any) -> None:
         item: dict[str, Any] = {"kind": kind, "name": name, "status": status}
         if why:
             item["why"] = why
-        reason = next((text for pattern, text in skips if pattern.search(name) or pattern.search(f"{kind}:{name}")), None)
+        reason = reason or next((text for pattern, text in skips if pattern.search(name) or pattern.search(f"{kind}:{name}")), None)
         if closed and status != "may_change_data":
             state = "closed"
         elif reason is not None:
@@ -488,12 +508,16 @@ def build_coverage(
         if owner[(name, path.rpartition(".")[0], base)] != path:
             continue
         unique = len(state.ids)
+        if state.pages > 1 and state.counts_page and state.total is not None and unique > state.total:
+            state.total = None  # It counts the rows of one page, not of the list.
         got = sum(state.ids.values())
         label = f"{name} {path}"
         repeat = f"; {got - unique} rows came twice" if got > unique else ""
         extra = {"rows": unique, "total": state.total, "arguments": json.loads(base)}
         if state.total is not None and unique < state.total:
             add("list", label, "short", f"{unique} different rows of {state.total}{repeat}", "fetch the other pages, then compare IDs, not row counts", **extra)
+        elif state.total is not None and unique > state.total:
+            add("list", label, "over_total", f"{unique} different rows, but the server says {state.total}{repeat}", "the list changed while you read it, or two lists were mixed: fetch it again in one go, then compare IDs", **extra)
         elif state.total is None and state.more:
             add("list", label, "more_pages", f"the last response says there is more after {unique} rows", "fetch the other pages", **extra)
         elif state.total is None and state.more is None and state.page_size and state.last == state.page_size:
@@ -519,42 +543,43 @@ def build_coverage(
             "repeat the ones you need for the other IDs, or say why these are enough", about=" ".join(names), calls=names,
         )
 
-    # Datasets that should agree.
-    # Lists that share at least half their IDs are taken to be about the same things.
-    groups: list[dict[tuple[str, str], set[str]]] = []
-    for where, ids in sorted(universes.items(), key=lambda pair: (-len(pair[1]), pair[0])):
-        if len(ids) < 5:
-            continue
-        home = next((g for g in groups if any(len(ids & other) >= len(ids) / 2 for other in g.values())), None)
-        if home is None:
-            groups.append({where: ids})
-        else:
-            home[where] = ids
-    for family in groups:
-        everything = set().union(*family.values())
-        largest = max(family, key=lambda where: (len(family[where]), where))
-        extra_ids = len(everything) - len(family[largest])
-        if extra_ids:
-            names = sorted({f"{where[0]} ({len(ids)})" for where, ids in family.items()})
-            add(
-                "datasets", f"{largest[0]} {largest[1]}", "disagree",
-                f"the biggest list has {len(family[largest])} IDs, but {extra_ids} more are in lists of the same things",
-                "find out which filter or page dropped them", about=" ".join(names), lists=names,
-            )
+    # Datasets that should agree, whatever they call their IDs.
+    for gap in links.compare(given):
+        gap = dict(gap)
+        add("datasets", gap.pop("name"), gap.pop("status"), gap.pop("why"), gap.pop("next"), about=" ".join([*gap.get("in", ()), *gap.get("not_in", ())]), **gap)
+    for place, broken in sorted(links.unreadable.items()):
+        add("files", place, "unreadable", f"{len(broken)} empty or broken file{'s' if len(broken) > 1 else ''}, so this data was not compared", "get them again", files=broken)
+    for place in links.empty:
+        add("files", place, "empty", "its files hold no values", "check the filter or the sign-in that produced them")
 
     unloaded = sorted(named_js - loaded_js)
     unopened = sum(len(names) for names in controls.values())
     blind = [
         "Routes and calls that only the server knows, or that another role or country sees, cannot appear in a capture.",
         "Filters and date ranges you did not try: a list that matches its total is only complete for its own arguments.",
+        "Rows that every dataset lacks: only a source outside the site, such as a bank statement, can show those.",
     ]
+    if links.files:
+        blind.append("Plain data files are compared by ID only: their pages and totals are not checked.")
+    if (links.filled or links.sources) and not links.families:
+        blind.append("No two datasets share enough IDs, so none was checked against another. A must_exist rule can compare them.")
+    if links.unsure:
+        blind.append(f"{len(links.unsure)} pairs of columns hold similar counting numbers under different names and were not compared; see unsure_links.")
+    if links.families and links.unmatched:
+        blind.append(f"{len(links.unmatched)} columns named like an ID match no other dataset, so nothing checked them; see unmatched_columns.")
+    if links.unread_types:
+        blind.append("Not read: " + ", ".join(f"{count} {kind}" for kind, count in links.unread_types.most_common(8)) + " files.")
+    if links.left_out:
+        blind.append("Left out as this toolkit's own or sign-in files: " + ", ".join(sorted(links.left_out)) + ".")
+    if links.ignored:
+        blind.append(f"{links.ignored} columns were ignored because of your rules.")
     if unloaded:
         blind.append(f"{len(unloaded)} scripts are named by the site and were never loaded; they may name more routes and calls.")
     if unopened:
         blind.append(f"{unopened} menus, tabs and similar controls were never opened.")
-    if not controls:
+    if captures and not controls:
         blind.append("These captures have no list of page controls, so unopened menus and tabs are unknown.")
-    if not any(call["good"] for call in calls.values()) and not any(page["embedded"] for page in pages):
+    if (captures or not links.filled) and not any(call["good"] for call in calls.values()) and not any(page["embedded"] for page in pages):
         # Nothing to compare is not the same as nothing missing. Focus and skip cannot hide this.
         items.append(
             {
@@ -570,6 +595,8 @@ def build_coverage(
         "result": "open_items" if open_items else "held_back_items" if held else "no_known_gaps",
         "ok": not open_items and not held,
         "captures": len(captures),
+        "data_files": links.files,
+        "compared": f"{len(links.families)} kind{'' if len(links.families) == 1 else 's'} of ID across {len({s for f in links.families for s in f['datasets']})} datasets",
         "focus": focus,
         "open_count": len(open_items),
         "counts": {
@@ -581,16 +608,21 @@ def build_coverage(
         "blind_spots": blind,
         "unopened_controls": controls,
         "scripts_not_loaded": unloaded,
+        "id_families": links.families,
+        "unsure_links": links.unsure,
+        "unmatched_columns": links.unmatched,
         "items": items,
     }
 
 
 def summarize(report: dict[str, Any], limit: int = 40) -> dict[str, Any]:
     """The part to read first; the full report is in coverage.json."""
-    order = ["no_data_seen", "sign_in", "short", "more_pages", "full_page", "disagree", "unfinished", "partly_unfinished", "failed", "empty", "partial_scope"]
+    order = ["no_data_seen", "sign_in", "unreadable", "rule_unmet", "rule_broken", "more_than_explained", "short", "over_total", "more_pages", "full_page", "disagree", "partial_ids", "unfinished", "partly_unfinished", "failed", "empty", "partial_scope"]
     ranked = sorted(report["open"], key=lambda item: order.index(item["status"]) if item["status"] in order else len(order))
-    out = {key: report[key] for key in ("result", "ok", "captures", "focus", "open_count", "counts", "states", "held_back", "blind_spots")}
-    out["open"] = [{k: v for k, v in item.items() if k not in ("arguments", "state")} for item in ranked[:limit]]
+    out = {key: report[key] for key in ("result", "ok", "captures", "data_files", "compared", "focus", "open_count", "counts", "states", "held_back", "blind_spots")}
+    out["open"] = [{k: v for k, v in item.items() if k not in ("arguments", "state", "ids", "files", "in", "not_in")} for item in ranked[:limit]]
+    if any(item.get("ids") for item in ranked):
+        out["ids"] = "The IDs themselves are only in the full report."
     if len(out["held_back"]) > limit:
         out["held_back"] = out["held_back"][:limit] + [f"and {len(report['held_back']) - limit} more"]
     if len(ranked) > limit:

@@ -105,6 +105,7 @@ reuse that profile, or let `capture` launch headless Chrome.
    reruns skip completed URLs and retry failures. Add `--discover 3 --max-pages 40`
    to open pages that the captured ones name. Then `coverage <dirs...>` lists
    what is still missing (`coverage.md`); do this before you call data complete.
+   Give it exports in JSON or CSV as well: it lists IDs that one of them lacks.
 6. Generate a client from a HAR: `export-client <har> <out_dir> --site <origin>
    [--with-session state.json]`, then check it live: `verify-client <out_dir>`.
 7. Regression/mock gates: `diff <baseline> <current> [--fail-on-change]` compares
@@ -139,6 +140,7 @@ redacted.
 | Single-page captures only | `sweep` with `step_js`, dedupe by id, `expected_total` reconciliation | `test_sweep_pagination_dedupe_and_negative` |
 | No resumable multi-page crawl | `crawl` + `crawl-state.json`, skip completed, retry failed | `test_crawl_resume_and_failure` |
 | Success on the pages you knew, silence about the rest | `crawl --discover`, `coverage`, sign-in landing check | `test_capture_coverage.py` |
+| Datasets that each look complete but do not hold the same IDs | `coverage` on captures and data files, `--rules` | `test_id_links.py` |
 | No regression/mock conformance check | `diff_captures` + strict `replay_conformance` (JSON/GraphQL incl. mutations) | `test_manifest_verify_diff_and_conformance`, CLI smoke |
 | Client had no sign-in and was never tried | `export-client --with-session`, `verify-client` | `test_signed_in_client_and_verify`, `test_read_only_rules` |
 | Tokens in page scripts survived in `redacted/` | Literal redaction + removal of every known secret value | `test_redacted_copies_hold_no_credentials` |

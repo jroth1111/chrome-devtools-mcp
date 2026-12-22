@@ -3221,13 +3221,14 @@ def _mcp_tools() -> list[dict[str, Any]]:
         },
         {
             "name": "coverage",
-            "description": "List what captures did NOT get: pages and calls the site names but nobody opened or called, lists shorter than the server's total, empty or unfinished answers, sign-in landings, IDs that lists of the same things disagree on. Run it before saying that data is complete. Offline.",
+            "description": "List what captures did NOT get: pages and calls the site names but nobody opened or called, lists shorter than the server's total, empty or unfinished answers, sign-in landings, IDs that one dataset has and a matching one lacks, also in plain JSON and CSV files. Run it before saying that data is complete. Offline.",
             "inputSchema": schema(
                 {
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Capture, sweep or crawl directories to judge together."},
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Capture, sweep, crawl or data directories (JSON, JSON lines, CSV) to judge together."},
                     "focus": {"type": "string", "description": "Regex for what matters, such as 'payout|invoice'."},
                     "skip": {"type": "object", "description": "Regex to the reason it does not matter."},
-                    "out": {"type": "string", "description": "File for the full report."},
+                    "rules": {"type": "object", "description": "must_exist, explained and ignore: which IDs must be where, and which gaps are fine. See references/coverage.md."},
+                    "out": {"type": "string", "description": "File for the full report, with the missing IDs."},
                     "limit": {"type": "integer", "default": 40},
                 },
                 ["paths"],
@@ -3374,8 +3375,8 @@ def _mcp_tools() -> list[dict[str, Any]]:
     ]
 
 
-def _coverage_command(paths: list[str], *, focus: Any, skip: Any, out: str | None, limit: int) -> dict[str, Any]:
-    report = coverage.build_coverage(paths, focus=focus, skip=skip)
+def _coverage_command(paths: list[str], *, focus: Any, skip: Any, rules: Any, out: str | None, limit: int) -> dict[str, Any]:
+    report = coverage.build_coverage(paths, focus=focus, skip=skip, rules=rules)
     summary = coverage.summarize(report, limit)
     if out:
         _write_private(Path(out), json.dumps(report, ensure_ascii=False, indent=2))
@@ -3433,7 +3434,8 @@ def _mcp_call(name: str, args: dict[str, Any], default_cdp: str | None) -> Any:
         )
     if name == "coverage":
         return _coverage_command(
-            args["paths"], focus=args.get("focus"), skip=args.get("skip"), out=args.get("out"), limit=int(args.get("limit", 40))
+            args["paths"], focus=args.get("focus"), skip=args.get("skip"), rules=args.get("rules"), out=args.get("out"),
+            limit=int(args.get("limit", 40)),
         )
     if name == "verify_capture":
         return verify_capture(args["capture_dir"])
@@ -3656,10 +3658,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip", help="JSON file: regex to the reason it does not matter.")
 
     p = sub.add_parser("coverage", help="List what captures did not get. Exit 1 while anything is open.")
-    p.add_argument("paths", nargs="+", help="Capture, sweep or crawl directories.")
+    p.add_argument("paths", nargs="+", help="Capture, sweep, crawl or data directories (JSON, JSON lines, CSV).")
     p.add_argument("--focus", help="Regex for what matters.")
     p.add_argument("--skip", help="JSON file: regex to the reason it does not matter.")
-    p.add_argument("--out", help="File for the full report.")
+    p.add_argument("--rules", help="JSON file: which IDs must exist where, and which gaps are fine.")
+    p.add_argument("--out", help="File for the full report, with the missing IDs.")
     p.add_argument("--limit", type=int, default=40)
 
     p = sub.add_parser("verify", help="Verify a capture/sweep/crawl manifest and hashes.")
@@ -3813,7 +3816,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1
         if args.command == "coverage":
-            result = _coverage_command(args.paths, focus=args.focus, skip=args.skip, out=args.out, limit=args.limit)
+            result = _coverage_command(args.paths, focus=args.focus, skip=args.skip, rules=args.rules, out=args.out, limit=args.limit)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result.get("ok") else 1
         if args.command == "verify":

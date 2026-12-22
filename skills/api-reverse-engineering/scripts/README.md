@@ -11,6 +11,8 @@ projects. They turn the control-layer rules into repeatable checks:
 | `graphql_sdl.py` | Deterministic GraphQL SDL inference from captured query documents + response values; no LLM key. | spectral's deterministic GraphQL analyzer (TypeRegistry -> SDL), stdlib reimplementation. |
 | `capture_tools.py` | Evidence manifest verification (SHA-256/size/checks), capture diffing (operations/endpoints/fields/schema/counts), strict replay conformance (JSON/GraphQL incl. mutation POSTs). | breakinggood capture/mock, spectral verification, HAR replay. |
 | `cdp_toolkit.py` | Combined CLI + MCP server: CDP capture -> HAR + bodies + SDL + records + sources + manifest/redacted, live source search/window, page snapshot, breakpoint hooks (args + return), client export with session and live check, redaction, storage-state auth handoff + session rotation, WebSocket/SSE, paginated sweep, resumable crawl, verify/diff/conformance. | chrome-devtools-mcp/rever/mcp-chrome capture, ghostwire breakpoint hooks, Wirebrowser source search, Browser.RE snapshot, spectral SDL, rever client export, ARE redaction fix, Playwright storage state, reverseloom resumable crawl. |
+| `capture_coverage.py` | Lists what captures did not get: pages, calls, rows, IDs. Used by `cdp_toolkit.py coverage`. | see `../references/coverage.md`. |
+| `id_links.py` | Finds IDs that one dataset has and a matching one lacks, in captures and in JSON/CSV files. Matches by value; knows no site. | see `../references/coverage.md`. |
 | `test_toolkit.py` | Self-contained unittest suite: redaction preservation, all capture adapters, count-mismatch and malformed-query negatives, HAR replay routing/404s, manifest verify/diff/conformance negatives. | distilled from the dogfood assertions for the helpers above. |
 | `test_cdp_toolkit.py` | End-to-end headless-Chrome suite for `cdp_toolkit.py`: capture/SDL/records/sources, source search/window, snapshot, hook args+return, generated client, MCP server, storage-state auth, WebSocket/SSE, expectations/manifest, sweep, crawl, plus negatives. | distilled from the combined toolkit behavior. |
 
@@ -20,7 +22,13 @@ projects. They turn the control-layer rules into repeatable checks:
 ```bash
 python3 test_toolkit.py -v       # 7 helper tests, stdlib only
 python3 test_cdp_toolkit.py -v   # 16 end-to-end tests, needs Chrome/Chromium
+python3 test_capture_coverage.py # 12 tests, stdlib only
+python3 test_id_links.py         # 21 tests, stdlib only
 ```
+
+Chrome 159 on macOS was seen to close itself about 30 seconds after a headless
+start. If `test_cdp_toolkit.py` then fails with "connection refused", run its
+tests one at a time: `python3 test_cdp_toolkit.py CDPToolkitTests.test_snapshot_page`.
 
 ## redact.py
 
@@ -200,6 +208,8 @@ python3 cdp_toolkit.py crawl https://example.test/a https://example.test/b \
 python3 cdp_toolkit.py crawl https://example.test/a /tmp/crawl \
   --cdp http://127.0.0.1:9222 --discover 3 --max-pages 40
 python3 cdp_toolkit.py coverage /tmp/crawl /tmp/sweep --out /tmp/coverage.json
+# The same for any folder of JSON or CSV files; the rules file is optional
+python3 cdp_toolkit.py coverage ~/exports --rules ~/exports/rules.json --out /tmp/coverage.json
 
 # Verify evidence; diff captures; replay-conform captured API calls
 python3 cdp_toolkit.py verify /tmp/capture

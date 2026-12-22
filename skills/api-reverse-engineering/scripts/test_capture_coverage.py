@@ -164,6 +164,16 @@ class CoverageTest(unittest.TestCase):
         bad = self._report(page(0, 3, 5), page(3, 1, 5))
         self.assertIn("4 different rows of 5", bad["open"][0]["why"])
 
+    def test_more_rows_than_the_total(self) -> None:
+        def page(offset: int, ids: str, total: int) -> dict:
+            return _request("Orders", {"offset": offset}, {"count": total, "rows": [{"id": f"id-{i}"} for i in ids]})
+
+        report = self._report(page(0, "abc", 4), page(3, "de", 4))
+        self.assertEqual(self._open(report), {("Orders", "over_total")})
+        self.assertIn("5 different rows, but the server says 4", report["open"][0]["why"])
+        # A count of the rows on each page is not a total.
+        self.assertTrue(self._report(page(0, "abc", 3), page(3, "de", 2))["ok"])
+
     def test_answers_that_are_not_data(self) -> None:
         report = self._report(
             _request("Slow", {}, None, status=None),
@@ -182,8 +192,8 @@ class CoverageTest(unittest.TestCase):
             return _request(name, {}, {"shops": [{"id": 1000 + n} for n in numbers]})
 
         report = self._report(shops("AllShops", range(10)), shops("PaidShops", range(3, 12)), _request("Payouts", {"shopId": 1001}, {"sum": 1}))
-        self.assertEqual(self._open(report), {("AllShops", "disagree"), ("AllShops", "partial_scope")})
-        self.assertIn("2 more", next(i["why"] for i in report["open"] if i["status"] == "disagree"))
+        self.assertEqual(self._open(report), {("AllShops", "disagree"), ("PaidShops", "disagree"), ("AllShops", "partial_scope")})
+        self.assertEqual([i["ids"] for i in report["open"] if i["status"] == "disagree"], [["1010", "1011"], ["1000", "1001", "1002"]])
 
     def test_focus_and_skip_are_counted(self) -> None:
         empty = [_request("Payouts", {}, {"rows": []}), _request("Banners", {}, {"rows": []})]
